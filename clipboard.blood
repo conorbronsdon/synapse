@@ -1,0 +1,190 @@
+/// The clipboard. It is read only when Ctrl+V is pressed, never otherwise.
+namespace synapse
+
+/// Pasted data older than this is deleted the next time something is pasted. A failed send keeps
+/// its own copy in the outbox.
+priv const KEEP_NS: i64 = 86_400_000_000_000
+/// A list of copied files is never this long.
+priv const MAX_LIST: u64 = 1_048_576
+
+pub const EMPTY_CLIPBOARD: str = "The clipboard is empty."
+
+/// What Ctrl+V found.
+@derive(std.Eq, std.Show)
+pub enum Clip {
+    /// A copied file where it lies, or a saved copy of an image or other data. `left_out` counts
+    /// the files that were copied along with it.
+    File { path: str, size: u64, left_out: u64 },
+    Text { text: str },
+}
+
+pub fn clipboard_dir() -> str needs { std.sys.Env } { std.path.join(home(), ".cache/synapse/clipboard") }
+
+/// The first of `wanted` that is offered.
+priv fn first_offered(offered: Vec<str>, wanted: Vec<str>) -> Option<str> {
+    for w in wanted {
+        if offered.contains(w) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+/// The image type to paste. An app offers one picture in many formats, so common ones go first.
+pub fn pick_image(offered: Vec<str>) -> Option<str> {
+    if first_offered(offered, ["image/png", "image/jpeg", "image/webp", "image/gif"]) is .Some(t) { return .Some(t.clone()) }
+    for o in offered {
+        if o.starts_with("image/") { return .Some(o.clone()) }
+    }
+    .None
+}
+
+pub fn pick_text(offered: Vec<str>) -> Option<str> {
+    if first_offered(offered, ["text/plain;charset=utf-8", "text/plain"]) is .Some(t) { return .Some(t.clone()) }
+    for o in offered {
+        if o.starts_with("text/plain;") { return .Some(o.clone()) }
+    }
+    // What X11 programs call plain text.
+    first_offered(offered, ["UTF8_STRING", "STRING", "TEXT"])
+}
+
+/// The type to take when it is no file, image or text. Real types first: X11 programs also offer
+/// bookkeeping such as `TIMESTAMP`.
+pub fn pick_other(offered: Vec<str>) -> Option<str> {
+    for o in offered {
+        if o.contains("/") { return .Some(o.clone()) }
+    }
+    .None
+}
+
+/// A file extension for a MIME type: `application/pdf` is `pdf`, and an unclear one is `bin`.
+pub fn extension_for(mime: str) -> str {
+    let end = mime.find(";") ?? mime.len()
+    let main: str = mime[0..end].trim()
+    let known: Vec<(str, str)> = [
+        ("image/jpeg", "jpg"), ("image/svg+xml", "svg"), ("image/x-icon", "ico"), ("text/uri-list", "txt"),
+        ("text/markdown", "md"), ("application/octet-stream", "bin"), ("audio/mpeg", "mp3"),
+    ]
+    for k in known {
+        if k.0 == main { return k.1.clone() }
+    }
+    let slash = main.find("/") ?? return "bin"
+    let sub: str = main[slash + 1..main.len()].clone()
+    if sub.starts_with("x-") { sub = sub[2..sub.len()].clone() }
+    if sub.is_empty() || sub.len() > 10 { return "bin" }
+    for i in 0..sub.len() {
+        let b = sub.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return "bin" }
+    }
+    sub
+}
+
+/// The paths in a `text/uri-list`. Web addresses and comments are skipped.
+pub fn copied_files(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in list.split("\n") {
+        let line: str = raw.trim()
+        if !line.starts_with("file:/") { continue }
+        let rest: str = line["file:".len()..line.len()].clone()
+        if rest.starts_with("//") {
+            // A host may stand before the path: file://localhost/etc/hosts
+            rest = rest[2..rest.len()].clone()
+            let slash = rest.find("/") ?? continue
+            rest = rest[slash..rest.len()].clone()
+        }
+        let path = ""
+        let decoded = (try std.url.decode_segment(rest, mut path)).is_ok()
+        out.push(if decoded { path } else { rest })
+    }
+    out
+}
+
+/// The first line with something on it, short enough to show.
+pub fn first_line(text: str) -> str {
+    for l in text.lines() {
+        if !l.trim().is_empty() { return shorten(l.trim(), 80) }
+    }
+    ""
+}
+
+priv fn read_type(mime: str, cap: u64) -> Vec<u8> needs { std.sys.Process } fails { Rejected } {
+    let c = std.sys.command("wl-paste")
+    c.args = ["--no-newline", "--type", mime.clone()]
+    c.timeout_ns = 10_000_000_000
+    let got = std.sys.run_bytes(c, cap + 1) catch {
+        std.sys.IoError { kind, .. } => fail Rejected { why: "Could not read the clipboard: ${io_why(kind)}." },
+    }
+    if got.truncated || got.stdout.len() > cap { fail Rejected { why: "The clipboard holds more than ${human(cap)}." } }
+    if !(got.status is .Code { code: 0 }) { fail Rejected { why: "Could not read $mime from the clipboard." } }
+    got.stdout.clone()
+}
+
+/// Reads whatever is on the clipboard: a copied file, else an image, else text, else the raw data.
+pub fn read_clipboard() -> Clip needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Rejected } {
+    let listed = run_tool("wl-paste", ["--list-types"], 5)
+    if !listed.ok {
+        if listed.code == 255 { fail Rejected { why: "Could not read the clipboard: ${listed.err.trim()}." } }
+        fail Rejected { why: EMPTY_CLIPBOARD } // wl-paste exits non-zero when nothing is copied
+    }
+    let offered: Vec<str> = []
+    for l in listed.out.lines() {
+        if !l.trim().is_empty() { offered.push(l.trim()) }
+    }
+    if offered.contains("text/uri-list") {
+        let files = copied_files(std.sys.decode_utf8_lossy(read_type("text/uri-list", MAX_LIST)?))
+        if !files.is_empty() {
+            let size = check_file(files[0])?
+            return .File { path: files[0].clone(), size, left_out: files.len() - 1 }
+        }
+    }
+    if pick_image(offered) is .Some(t) { return save_clip(t)? }
+    if pick_text(offered) is .Some(t) {
+        let text = std.sys.decode_utf8_lossy(read_type(t, MAX_FILE)?)
+        if text.trim().is_empty() { fail Rejected { why: EMPTY_CLIPBOARD } }
+        return .Text { text }
+    }
+    let .Some(other) = pick_other(offered) else { fail Rejected { why: EMPTY_CLIPBOARD } }
+    save_clip(other)?
+}
+
+/// Saves clipboard data as it is, in a file named after its type.
+priv fn save_clip(mime: str) -> Clip needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Rejected } {
+    let bytes = read_type(mime, MAX_FILE)?
+    if bytes.is_empty() { fail Rejected { why: EMPTY_CLIPBOARD } }
+    let ext = extension_for(mime)
+    let dir = clipboard_dir()
+    try {
+        make_private_dir(dir)?
+        prune_clips(dir)
+        let now = std.sys.Clock.wall()
+        let local = std.time.local(now) catch { _ => std.time.utc(now) }
+        let base = std.path.join(dir, "pasted-${std.time.format_civil(local, "%Y-%m-%d-%H%M%S")}")
+        let path = "$base.$ext"
+        for n in 2..100 {
+            if !std.sys.Fs.exists(path)? { break }
+            path = "$base-$n.$ext"
+        }
+        std.sys.Fs.write(path, bytes)?
+        .File { path, size: bytes.len(), left_out: 0 }
+    } catch {
+        std.sys.IoError { path, kind } => fail Rejected { why: "Cannot save the clipboard to $path: ${io_why(kind)}." },
+    }
+}
+
+priv fn prune_clips(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in all {
+        if !e.name.starts_with("pasted-") { continue }
+        let path = std.path.join(dir, e.name)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if st is .Some(s) {
+            if s.kind is .File && now - s.modified.ns > KEEP_NS { std.sys.Fs.remove(path) ?? () }
+        }
+    }
+}
+
+/// "2 more copied files were left out.", or nothing.
+pub fn left_out_note(n: u64) -> str {
+    if n == 0 { return "" }
+    if n == 1 { return "1 more copied file was left out." }
+    "$n more copied files were left out."
+}

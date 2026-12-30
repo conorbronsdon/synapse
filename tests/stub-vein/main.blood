@@ -1,0 +1,81 @@
+/// A stand-in for Vein, only for the tests. `tests/run` builds it.
+///
+/// It listens on a free port of this machine, writes that port to `<dir>/port` and every request
+/// to `<dir>/log`. Files in `<dir>` steer it: `vein-status` and `upload-status` hold a status
+/// code, `vein-delay` holds milliseconds. The last file sent is kept as `<dir>/upload`.
+namespace stub_vein
+
+priv const R_UPLOAD: u32 = 1
+priv const R_MESSAGE: u32 = 2
+
+@derive(std.Json)
+priv struct StubMessage { text: str, upload_id: Option<str> }
+
+@derive(std.Json)
+priv struct ErrorReply { error: str }
+
+@derive(std.Json)
+priv struct UploadReply { upload_id: str }
+
+@derive(std.Json)
+priv struct MessageReply { id: str, state: str }
+
+priv fn stub_number(dir: str, name: str, normal: u64) -> u64 needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(std.path.join(dir, name)) ?? ""
+    std.num.parse_u64(raw.trim()) ?? normal
+}
+
+priv fn stub_log(dir: str, line: str) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(std.path.join(dir, "log"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$line\n")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv layer StubVein(dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/v1/uploads", R_UPLOAD)?
+        b.add(.Post, "/v1/inboxes/{inbox}/messages", R_MESSAGE)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let wait = stub_number(dir, "vein-delay", 0)
+        if wait > 0 { std.time.sleep(std.time.millis(wait.to_i64())) }
+        if (req.bearer() ?? "") != "test-token" { return http.Response.json(401, ErrorReply { error: "bad token" }) }
+        if req.route_id == R_UPLOAD {
+            let query: str = std.text.from_utf8_slice(req.query()) ?? ""
+            stub_log(dir, "upload [$query] ${req.body_bytes().len()} bytes")
+            std.sys.Fs.write(std.path.join(dir, "upload"), std.slice.to_vec(req.body_bytes())) ?? ()
+            let status = stub_number(dir, "upload-status", 201).to_u16()
+            if status >= 300 { return http.Response.json(status, ErrorReply { error: "stub upload" }) }
+            return http.Response.json(status, UploadReply { upload_id: "up-1" })
+        }
+        if req.route_id == R_MESSAGE {
+            let raw: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let m = std.json.decode<StubMessage>(raw) catch { _ => return http.Response.json(400, ErrorReply { error: "bad JSON" }) }
+            stub_log(dir, "send ${req.param(0) ?? "?"} [${m.text}] [${m.upload_id.clone() ?? "no file"}]")
+            let status = stub_number(dir, "vein-status", 202).to_u16()
+            if status >= 300 { return http.Response.json(status, ErrorReply { error: "stub says no" }) }
+            return http.Response.json(status, MessageReply { id: "msg-1", state: "queued" })
+        }
+        http.Response.empty(404)
+    }
+}
+
+/// Runs until it is killed, or for two minutes, so a crashed test leaves nothing behind.
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        let dir = std.os.args()[0]
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move l) ?? ()
+        std.sys.write_text(std.path.join(dir, "port.new"), "${std.sys.Net.local_port(l)?}")?
+        std.sys.Fs.rename(std.path.join(dir, "port.new"), std.path.join(dir, "port"))?
+        let began = std.sys.Clock.now()
+        provide { StubVein(dir) } {
+            let config = http.Config { max_body: 20_000_000 }
+            http.serve_on(l, http.ServeOptions { config, tick_ms: .Some(500) }) { _n =>
+                if std.sys.Clock.now() - began > 120_000_000_000 { http.TickAction.Stop } else { http.TickAction.Continue }
+            }?
+        }
+    }
+}

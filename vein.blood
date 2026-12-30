@@ -1,0 +1,105 @@
+namespace synapse
+
+/// Why Vein didn't take a message. `why` is for the user and never holds the token.
+@derive(std.Eq, std.Show)
+pub enum SendError {
+    /// No usable answer: DNS, connection, TLS or a timeout.
+    Network { why: str },
+    /// Vein answered, but can't take it right now (5xx, 507, 429).
+    Busy { status: u16, why: str },
+    /// The token was refused (401, 403).
+    Auth { status: u16, why: str },
+    /// Vein says it's too big (413).
+    TooLarge { why: str },
+    /// Any other refusal. Sending the same thing again won't help.
+    Refused { status: u16, why: str },
+    /// A success without a message id, so nobody knows whether it was queued.
+    Unclear { why: str },
+    /// Our own copy of the file can't be read any more.
+    File { why: str },
+}
+
+@derive(std.Json)
+priv struct UploadReply { upload_id: Option<str> }
+
+@derive(std.Json)
+priv struct MessageReply { id: Option<str> }
+
+@derive(std.Json)
+priv struct MessageBody {
+    text: str
+    @std.Json(omit_empty)
+    upload_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct ErrorReply { error: Option<str> }
+
+/// The whole upload counts as "waiting for headers", so 15 MiB needs far more than the default 30 s.
+priv const UPLOAD_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 180_000, total_ms: 180_000, idle_ms: 30_000 }
+priv const MESSAGE_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 45_000, idle_ms: 30_000 }
+
+priv fn network_why(kind: http.RequestError) -> str {
+    match kind {
+        .Connect { .. } => "Cannot connect to Vein.",
+        .Dns { .. } => "Cannot find Vein's address (is Tailscale up?).",
+        .Tls { .. } => "The secure connection to Vein failed.",
+        .Timeout { .. } => "Vein took too long to answer.",
+        .PrivateAddress { .. } | .Insecure => "The connection to Vein is not allowed.",
+        _ => "The connection to Vein broke.",
+    }
+}
+
+/// Vein's own words for a refusal, when it gave any.
+priv fn reply_why(r: http.ClientResponse) -> str {
+    let said: str = r.text() ?? "" // an answer that is no text still has its status
+    let parsed: Option<ErrorReply> = try std.json.decode<ErrorReply>(said)
+    if parsed is .Some(p) {
+        if p.error is .Some(e) { return "HTTP ${r.status}: ${shorten(e, 200)}" }
+    }
+    let plain = said.trim()
+    if plain.is_empty() { "HTTP ${r.status}" } else { "HTTP ${r.status}: ${shorten(plain, 200)}" }
+}
+
+priv fn call(cfg: Config, move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { SendError } {
+    let ready = req.with_bearer(cfg.token) catch {
+        _ => fail SendError.Auth { status: 0, why: "The token in the config has characters a token can't have." },
+    }
+    let r = http.Client.execute(ready) catch {
+        http.ClientError.Request { kind, .. } => fail SendError.Network { why: network_why(kind) },
+        http.ClientError.Response { .. } => fail SendError.Network { why: "Vein's answer was cut off." },
+    }
+    let s = r.status
+    if s >= 200 && s < 300 { return r }
+    let why = reply_why(r)
+    if s == 401 || s == 403 { fail SendError.Auth { status: s, why: "Vein refused the token ($why)." } }
+    if s == 413 { fail SendError.TooLarge { why: "Too large for Vein ($why). The limits are $MAX_TEXT bytes of text and one 15 MiB file." } }
+    if s == 429 || s == 408 || s >= 500 { fail SendError.Busy { status: s, why: "Vein can't take it right now ($why)." } }
+    fail SendError.Refused { status: s, why: "Vein refused it ($why)." }
+}
+
+/// Sends one message: the file first, if there is one, then the text pointing at it.
+/// Answers Vein's message id. Only a success with an id counts as sent.
+pub fn deliver(cfg: Config, m: Message) -> str needs { http.Client, std.sys.Fs } fails { SendError } {
+    let upload: Option<str> = .None
+    if m.file is .Some(path) {
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind, .. } => fail SendError.File { why: "Cannot read $path: ${io_why(kind)}." },
+        }
+        let url = "${cfg.vein_url}/v1/uploads?name="
+        std.url.encode_component(mut url, file_name(path))
+        let r = call(cfg, http.ClientRequest.post(url).with_bytes_body(move bytes).with_timeout(UPLOAD_TIMEOUT))?
+        let got: Option<UploadReply> = try r.json<UploadReply>()
+        let id: str = if got is .Some(g) { g.upload_id.clone() ?? "" } else { "" }
+        // Nothing is queued yet, so trying again later is safe.
+        if id.is_empty() { fail SendError.Busy { status: r.status, why: "Vein took the file but gave no upload id." } }
+        upload = .Some(id)
+    }
+    let url = "${cfg.vein_url}/v1/inboxes/${m.inbox}/messages"
+    let body = MessageBody { text: m.text.clone(), upload_id: upload }
+    let r = call(cfg, http.ClientRequest.post(url).with_json(body).with_timeout(MESSAGE_TIMEOUT))?
+    let got: Option<MessageReply> = try r.json<MessageReply>()
+    let id: str = if got is .Some(g) { g.id.clone() ?? "" } else { "" }
+    if id.is_empty() { fail SendError.Unclear { why: "Vein answered HTTP ${r.status} without a message id, so it may or may not have arrived." } }
+    id
+}

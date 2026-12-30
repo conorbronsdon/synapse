@@ -1,0 +1,150 @@
+namespace synapse
+
+/// Exit codes shared by every command.
+pub const EXIT_OK: u8 = 0
+/// The input was refused (by us or by Vein) and nothing was saved.
+pub const EXIT_REJECTED: u8 = 1
+/// Not sent. The message is in the outbox unless the output says otherwise.
+pub const EXIT_NOT_SENT: u8 = 2
+/// A config problem, or the Omarchy shell could not be reached.
+pub const EXIT_CONFIG: u8 = 3
+
+/// One line of output. Fields that don't apply are left out.
+@derive(std.Json)
+pub struct Event {
+    pub event: str
+    @std.Json(omit_empty)
+    pub id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub inbox: Option<str> = .None
+    /// The outbox entry this line is about.
+    @std.Json(omit_empty)
+    pub entry: Option<str> = .None
+    @std.Json(omit_empty)
+    pub kind: Option<str> = .None
+    @std.Json(omit_empty)
+    pub reason: Option<str> = .None
+    @std.Json(omit_empty)
+    pub auto_retry: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub path: Option<str> = .None
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty)
+    pub size: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub note: Option<str> = .None
+}
+
+pub fn Event.new(event: str) -> Event { Event { event: event.clone() } }
+
+/// Prints one event as one line of JSON. A closed stdout is not worth failing a send over.
+pub fn emit(e: Event) needs { std.sys.Stdio } {
+    let line = std.json.encode(e)
+    line.push("\n")
+    std.sys.Stdio.write_out(line) ?? ()
+}
+
+/// What a finished helper program said. A program that can't start reads as a failure.
+pub struct Ran {
+    pub ok: bool
+    pub code: u64
+    pub out: str
+    pub err: str
+}
+
+/// Runs a helper program to its end, with a time limit.
+pub fn run_tool(prog: str, args: Vec<str>, secs: u64) -> Ran needs { std.sys.Process } {
+    let c = std.sys.command(prog)
+    c.args = args.clone()
+    c.timeout_ns = secs * 1_000_000_000
+    try {
+        let o = std.sys.Process.run_status(c)?
+        let code: u64 = if o.status is .Code { code } { code.to_u64() } else { 255 }
+        Ran { ok: code == 0, code, out: o.stdout.clone(), err: o.stderr.clone() }
+    } catch {
+        std.sys.IoError { kind, .. } => Ran { ok: false, code: 255, out: "", err: "cannot run $prog: ${io_why(kind)}" },
+    }
+}
+
+/// An I/O failure in plain words.
+pub fn io_why(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied | .NotPermitted => "permission denied",
+        .TimedOut => "it took too long",
+        .Exists => "it already exists",
+        .IsDir => "it is a folder",
+        .NotDir => "not a folder",
+        .NotEmpty => "the folder is not empty",
+        .BrokenPipe => "the pipe closed",
+        .WouldBlock => "it is busy",
+        .UnexpectedEof => "it ended early",
+        .Invalid => "it is not usable",
+        .Other { code } => "error $code",
+    }
+}
+
+pub fn io_text(e: std.sys.IoError) -> str { "${e.path}: ${io_why(e.kind)}" }
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("HOME") ?? "/" }
+
+/// Like `stat`, but a symbolic link answers for the file it points at.
+pub fn stat_target(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn file_name(path: str) -> str { std.path.file_name(path) ?? path.clone() }
+
+/// A path that still means the same thing to a program in another folder.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    std.path.normalize(std.path.join(std.sys.Fs.resolve(".") ?? "/", path))
+}
+
+/// Makes a folder only its owner can open, and its parents.
+pub fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    let parent = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(parent)?
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .Exists) { fail std.sys.IoError { kind, path: at.clone() } }
+        },
+    }
+}
+
+/// At most `max` bytes of `s`, cut between characters.
+pub fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    let head: str = s[0..cut].clone()
+    head.push("...")
+    head
+}
+
+/// Writes one line to the user's journal: `journalctl --user -t synapse`.
+pub fn log_journal(msg: str) needs { std.sys.Process } {
+    let c = std.sys.command("systemd-cat")
+    c.args = ["-t", "synapse", "-p", "warning"]
+    try {
+        let kid = std.sys.spawn_stdin(c)?
+        let _ = try kid.write_all("$msg\n")
+        let _ = std.sys.PipeChild.close(move kid)?
+    } catch {
+        std.sys.IoError { .. } => {}, // no journal, and nowhere better to say so
+    }
+}
+
+/// Shows a desktop notification.
+pub fn notify(title: str, body: str, critical: bool) needs { std.sys.Process } {
+    let args: Vec<str> = ["--app-name", "Synapse"]
+    if critical {
+        args.push("-u")
+        args.push("critical")
+    }
+    args.push(title.clone())
+    if !body.is_empty() { args.push(body.clone()) }
+    let r = run_tool("omarchy-notification-send", args, 10)
+    if !r.ok { log_journal("could not notify: $title $body") }
+}

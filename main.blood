@@ -1,0 +1,100 @@
+namespace synapse
+
+/// More than any message may hold, so a too long one is refused with its size.
+priv const STDIN_CAP: u64 = 4_194_304
+
+/// The message text from stdin. A terminal with a file to send means there is no caption.
+priv fn stdin_text(has_file: bool) -> str needs { std.sys.Stdio } fails { Rejected } {
+    if has_file && std.sys.Stdio.is_tty(0) { return "" }
+    let raw = std.sys.Stdio.read_all_bytes(STDIN_CAP) catch { _ => fail Rejected { why: "Cannot read the text from stdin, or it is far too long." } }
+    raw.to_str() catch { _ => fail Rejected { why: "The text is not valid UTF-8." } }
+}
+
+priv fn cmd_send(to: Option<str>, file: Option<str>, text: Option<str>) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // Config problems come first, so a broken setup is never reported as a bad message.
+    let cfg = load_config() catch { ConfigError { why } => return config_problem(why) }
+    let inbox: str = to.clone() ?? cfg.inbox.clone()
+    let body: str = if text is .Some(t) { t.clone() } else {
+        stdin_text(file.is_some()) catch { Rejected { why } => return rejected(why) }
+    }
+    let m = Message { inbox: inbox.clone(), text: body, file: file.clone() }
+    check_message(m) catch { Rejected { why } => return rejected(why) }
+    report(send_message(cfg, m), inbox)
+}
+
+priv fn cmd_check(file: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = load_config() catch { ConfigError { why } => return config_problem(why) }
+    let e = Event { event: "ok", inbox: .Some(cfg.inbox.clone()) }
+    if file is .Some(path) {
+        let size = check_file(path) catch { Rejected { why } => return rejected(why) }
+        e.name = .Some(file_name(path))
+        e.size = .Some(size)
+    }
+    emit(e)
+    EXIT_OK
+}
+
+priv fn cmd_popup(text_file: Option<str>, attach: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let p = Prefill {}
+    if text_file is .Some(path) {
+        let raw = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => return rejected("Cannot read $path: ${io_why(kind)}.") }
+        p.text = .Some(std.sys.decode_utf8_lossy(raw))
+    }
+    // The shell runs in another folder. A bad path is passed on too: the box says what is wrong.
+    if attach is .Some(path) { p.file = .Some(absolute(path)) }
+    open_popup(p) catch { Rejected { why } => return config_problem(why) }
+    emit(Event.new("popup"))
+    EXIT_OK
+}
+
+/// For the box's own Ctrl+V. Text is left to the box, which pastes it where the cursor is.
+priv fn cmd_paste() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let clip = read_clipboard() catch {
+        Rejected { why } => {
+            emit(Event { event: "rejected", kind: .Some(if why == EMPTY_CLIPBOARD { "no_file" } else { "input" }), reason: .Some(why.clone()) })
+            return EXIT_REJECTED
+        },
+    }
+    match clip {
+        .Text { .. } => {
+            emit(Event { event: "rejected", kind: .Some("no_file"), reason: .Some("The clipboard holds text.") })
+            EXIT_REJECTED
+        },
+        .File { path, size, left_out } => {
+            let note = left_out_note(left_out)
+            emit(Event { event: "file", path: .Some(path.clone()), size: .Some(size), note: if note.is_empty() { .None } else { .Some(note) } })
+            EXIT_OK
+        },
+    }
+}
+
+/// Both client defaults are opened up on purpose:
+/// - `allow_private_ips`: Vein lives on the tailnet, and its 100.64.0.0/10 addresses count as private.
+/// - `allow_http`: only for a stub Vein on this machine, or the config's `plain_http_host`.
+///   `url_problem` refuses plain http to any other host before a request is made, so the token
+///   never leaves in clear text.
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let cmd = parse_args(std.os.args()) ?? {
+            std.sys.Stdio.eprintln(USAGE)
+            return EXIT_REJECTED
+        }
+        match cmd {
+            .Send { to, file, text } => cmd_send(to, file, text),
+            .Resend { entry } => {
+                let cfg = load_config() catch { ConfigError { why } => return config_problem(why) }
+                resend(cfg, entry)
+            },
+            .Capture { direct } => capture(direct),
+            .CaptureKey { word } => press_key(word),
+            .Popup { text_file, attach } => cmd_popup(text_file, attach),
+            .Check { file } => cmd_check(file),
+            .Paste => cmd_paste(),
+            .Help => {
+                std.sys.Stdio.eprintln(USAGE)
+                EXIT_OK
+            },
+        }
+    }
+}

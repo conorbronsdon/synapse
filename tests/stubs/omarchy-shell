@@ -1,0 +1,10 @@
+#!/bin/bash
+echo "popup $2 $3 in submap $(<"$FAKE/submap")" >>"$FAKE/log"
+jq -j '.text // empty' <<<"$4" >"$FAKE/popup-text"
+jq -j ".note // empty" <<<"$4" >"$FAKE/popup-note"
+file=$(jq -r '.file // empty' <<<"$4")
+if [[ -n $file ]]; then
+  echo -n "$file" >"$FAKE/popup-file"
+  [[ -s $file ]] || echo "attachment missing" >>"$FAKE/log"
+fi
+if [[ -e $FAKE/popup-fails ]]; then echo unknown; elif [[ $2 == summon ]]; then echo ok; fi

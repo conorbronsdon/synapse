@@ -1,0 +1,4 @@
+#!/bin/bash
+echo "grim $2" >>"$FAKE/log"
+[[ -e $FAKE/grim-fails ]] && exit 1
+printf 'png' >"$3"

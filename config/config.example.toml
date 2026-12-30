@@ -1,0 +1,7 @@
+# Copy to ~/.config/synapse/config.toml, then: chmod 600 ~/.config/synapse/config.toml
+# Synapse refuses to run while anyone else can read it.
+vein_url = "https://vein.your-tailnet.ts.net"
+# Only if that Vein is plain http inside your tailnet: its exact name, without the port.
+# plain_http_host = "vein.your-tailnet.ts.net"
+default_inbox = "agent"
+token = "paste-your-vein-token-here"

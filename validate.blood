@@ -1,0 +1,63 @@
+namespace synapse
+
+/// The most text one message may carry, in bytes.
+pub const MAX_TEXT: u64 = 16_384
+/// The largest file one message may carry.
+pub const MAX_FILE: u64 = 15_728_640
+
+/// Why something can't be sent, for the user. Nothing has left the machine.
+@derive(std.Eq, std.Show)
+pub struct Rejected { pub why: str }
+
+/// One message for one inbox: text, a file, or both.
+@derive(std.Eq)
+pub struct Message {
+    pub inbox: str
+    pub text: str
+    pub file: Option<str>
+}
+
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = if bytes < 1_048_576 { 1024 } else { 1_048_576 }
+    let name = if bytes < 1_048_576 { "KiB" } else { "MiB" }
+    // One decimal, rounded.
+    let tenths = (bytes * 10 + unit / 2) / unit
+    "${tenths / 10}.${tenths % 10} $name"
+}
+
+pub fn check_text(text: str) fails { Rejected } {
+    if text.len() > MAX_TEXT {
+        fail Rejected { why: "The text is ${text.len()} bytes; the limit is $MAX_TEXT. Send it as a .txt or .md file instead." }
+    }
+}
+
+/// Checks a file and answers its size. Any type is fine.
+pub fn check_file(path: str) -> u64 needs { std.sys.Fs } fails { Rejected } {
+    let name = file_name(path)
+    let st = stat_target(path) catch {
+        std.sys.IoError { kind, .. } => fail Rejected { why: if kind is .NotFound { "$path does not exist." } else { "Cannot read $path: ${io_why(kind)}." } },
+    }
+    if !(st.kind is .File) { fail Rejected { why: "$path is not a regular file." } }
+    if st.len == 0 { fail Rejected { why: "$name is empty." } }
+    if st.len > MAX_FILE {
+        fail Rejected { why: "$name is ${human(st.len)} (${st.len} bytes); the limit is 15 MiB ($MAX_FILE bytes)." }
+    }
+    // Opened once, so an unreadable file is refused here and not halfway through a send.
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        std.sys.IoError { kind, .. } => fail Rejected { why: "Cannot read $path: ${io_why(kind)}." },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    st.len
+}
+
+/// Every check a message must pass before any network traffic.
+pub fn check_message(m: Message) needs { std.sys.Fs } fails { Rejected } {
+    if !inbox_ok(m.inbox) { fail Rejected { why: "\"${m.inbox}\" is not an inbox name. Use letters, digits, - and _." } }
+    if m.file is .Some(path) {
+        let _ = check_file(path)?
+    } else if m.text.trim().is_empty() {
+        fail Rejected { why: "The message is empty." }
+    }
+    check_text(m.text)?
+}

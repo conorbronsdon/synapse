@@ -1,0 +1,5 @@
+#!/bin/bash
+# Clang 23.1.5 can miscompile vectorized loops, and Blood warns about it. This turns that
+# optimisation off. Blood still prints the warning, because it only looks at the version.
+# Not needed from Clang 23.1.8 on.
+exec /usr/bin/clang -fno-vectorize "$@"

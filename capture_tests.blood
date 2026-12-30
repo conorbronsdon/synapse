@@ -1,0 +1,1190 @@
+/// The capture flow, end to end: the real `synapse` binary, with stubs for Voxtype, slurp, grim,
+/// Hyprland, the shell and notifications, and a stub Vein on this machine.
+///
+/// Run them with `tests/run`, which builds both binaries first. The programs the binary can reach
+/// are only those in `$SYNAPSE_TEST_BIN`, so a missing stub never touches the real desktop.
+namespace synapse
+
+priv struct Case {
+    /// Steers the stubs, and holds their log.
+    fake: str
+    run: str
+    env: Vec<str>
+    vein: u64
+}
+
+priv fn must_env(name: str) -> str needs { std.sys.Env } fails { Rejected } {
+    std.sys.Env.var_non_empty(name) ?? fail Rejected { why: "$name is not set. Run these tests with tests/run." }
+}
+
+priv fn case_new() -> Case needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Rejected } {
+    let bin = must_env("SYNAPSE_TEST_BIN")?
+    for tool in ["synapse", "stub-vein", "hyprctl", "voxtype", "slurp", "grim", "wl-paste", "omarchy-shell", "omarchy-notification-send", "systemd-cat"] {
+        if !std.sys.Fs.exists(std.path.join(bin, tool))? { fail Rejected { why: "$bin has no $tool. Run these tests with tests/run." } }
+    }
+    let t = std.r#test.TempDir.with_prefix("synapse-case")?
+    let root = std.r#test.TempDir.keep(move t)
+    let fake = std.path.join(root, "fake")
+    let run = std.path.join(root, "run")
+    std.sys.Fs.make_dir_all(std.path.join(run, "voxtype"))?
+    std.sys.Fs.make_dir_all(fake)?
+    let env: Vec<str> = ["FAKE=$fake", "XDG_RUNTIME_DIR=$run", "HOME=$root/home", "PATH=$bin", "LANG=C.UTF-8"]
+    let c = Case { fake, run, env, vein: 0 }
+    std.sys.write_text(std.path.join(c.run, "voxtype/state"), "idle\n")?
+    c.set("submap", "reset")
+    c.set("log", "")
+    c.set("slurp", "100 200 640 480")
+    c.set("speech", "look at this\n")
+    let pid = c.sh("stub-vein \"$$FAKE\" >\"$$FAKE/vein.out\" 2>&1 & echo $$!")
+    c.vein = std.num.parse_u64(pid) ?? 0
+    c.until("the stub Vein is up") { => std.sys.Fs.exists(std.path.join(c.fake, "port")) ?? false }
+    c.write_config("http://127.0.0.1:${c.get("port")}")?
+    c
+}
+
+priv fn Case.write_config(c: Case, url: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.parent(c.fake) ?? "", "home/.config/synapse")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write(std.path.join(dir, "config.toml"), std.bytes.of_str("vein_url = \"$url\"\ndefault_inbox = \"agent\"\ntoken = \"test-token\"\n"))?
+}
+
+/// Ends the stub Vein and deletes the case.
+priv fn Case.done(c: Case) needs { std.sys.Fs, std.sys.Process } {
+    if c.vein > 0 { std.sys.Process.kill(c.vein, 15) ?? () }
+    std.sys.Fs.remove_tree(std.path.parent(c.fake) ?? c.fake.clone()) ?? ()
+}
+
+priv fn Case.set(c: Case, name: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(std.path.join(c.fake, name), text) ?? ()
+}
+
+priv fn Case.get(c: Case, name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(std.path.join(c.fake, name)) ?? "(no file $name)"
+}
+
+/// Puts something on the case's clipboard, in one type.
+priv fn Case.clip(c: Case, mime: str, data: str) needs { std.sys.Fs } {
+    c.set("clip-types", "TIMESTAMP\n$mime\n")
+    c.set("clip-${mime.replace("/", "_")}", data)
+}
+
+/// Writes a file and copies it, as a file manager does.
+priv fn Case.copy_file(c: Case, name: str, data: str) needs { std.sys.Fs } {
+    c.set(name, data)
+    c.clip("text/uri-list", "file://${c.fake}/${name.replace(" ", "%20")}\r\n")
+}
+
+/// A capture without a screenshot: Ctrl+V during the selection, then Enter until it ends.
+priv fn Case.paste_run(c: Case, args: Vec<str>) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    c.set("slurp", "wait")
+    let kid = c.bg(args)?
+    defer std.sys.IoChild.abort(move kid)
+    c.until_slurp()
+    c.key("paste")
+    c.until_log("wl-paste --list-types")
+    nap(500)
+    // Text leaves the selection up, so there it takes one Enter more.
+    if c.get("log").contains("--type text/plain") {
+        c.key("enter")
+        nap(500)
+    }
+    c.key("enter")
+    ended(mut kid)
+}
+
+priv fn Case.has_file(c: Case, name: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(c.fake, name)) ?? false
+}
+
+priv fn Case.state(c: Case, name: str) -> str { std.path.join(std.path.join(c.run, "synapse"), name) }
+
+/// Runs a shell line in the case's own environment and answers what it printed.
+priv fn Case.sh(c: Case, line: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/bash")
+    cmd.args = ["-c", line.clone()]
+    cmd.env = .Some(c.env.clone())
+    cmd.timeout_ns = 30_000_000_000
+    let o = std.sys.Process.run_status(cmd) catch { e => return "cannot run it: $e" }
+    o.stdout.trim()
+}
+
+/// Starts `synapse` in the background. Its output goes to `$FAKE/out`.
+priv fn Case.bg(c: Case, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.path.join(std.sys.Env.var("SYNAPSE_TEST_BIN") ?? "", "synapse"))
+    cmd.args = args.clone()
+    cmd.env = .Some(c.env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: std.path.join(c.fake, "out"), append: true },
+        stderr: .File { path: std.path.join(c.fake, "err"), append: true }, ..std.sys.SpawnOptions.piped()
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+/// Waits for the end of a run: its exit code, or 999 when it doesn't end.
+priv fn ended(mut kid: std.sys.IoChild) -> u64 {
+    let e: Option<std.sys.Exit> = kid.wait_within(20_000_000_000) ?? .None
+    let .Some(exit) = e else { return 999 }
+    match exit {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 1000 + number.to_u64(),
+        .Unknown { .. } => 998,
+    }
+}
+
+priv fn alive(mut kid: std.sys.IoChild) -> bool {
+    let e: Option<std.sys.Exit> = kid.try_wait() ?? .None
+    e.is_none()
+}
+
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+priv fn Case.until(c: Case, what: str, ready: || -> bool) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    for _ in 0..100 {
+        if ready() { return }
+        nap(100)
+    }
+    std.r#test.fail_msg("timed out waiting until $what. Log:\n${c.get("log")}")
+}
+
+priv fn Case.until_log(c: Case, part: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    c.until("the log has \"$part\"") { => c.get("log").contains(part) }
+}
+
+priv fn Case.until_slurp(c: Case) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    c.until("slurp is up") { => c.has_file("slurp-up") }
+}
+
+priv fn Case.key(c: Case, word: str) needs { std.sys.Process } { let _ = c.sh("synapse capture key $word") }
+
+priv fn Case.want(c: Case, part: str) needs { std.sys.Fs, std.test.Asserts } {
+    if !c.get("log").contains(part) { std.r#test.fail_msg("missing in the log: $part\n${c.get("log")}") }
+}
+
+priv fn Case.wont(c: Case, part: str) needs { std.sys.Fs, std.test.Asserts } {
+    if c.get("log").contains(part) { std.r#test.fail_msg("should not be in the log: $part\n${c.get("log")}") }
+}
+
+/// Enter during the recording, once the screenshot is taken.
+priv fn Case.speak_and_stop(c: Case, mut kid: std.sys.IoChild) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } {
+    c.until_log("grim ")
+    nap(300)
+    c.key("enter")
+    ended(mut kid)
+}
+
+/// What must be true after every run: normal keys, no lock, no recording of ours.
+priv fn Case.clean(c: Case) needs { std.sys.Fs, std.test.Asserts } {
+    std.r#test.assert_eq("submap", c.get("submap").trim(), "reset")
+    let got: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path(c.state("run")) ?? .None
+    if move got is .Some(lock) { std.sys.Fs.Lock.release(move lock) } else { std.r#test.fail_msg("the lock is still held") }
+    assert !(std.sys.Fs.exists(c.state("voice")) ?? true)
+}
+
+// ---- Selecting ----
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: region, then Enter: box with caption and screenshot" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let words = "He said \"hi\" \\ there\nümläut 猫 $$(touch x)"
+        c.set("speech", "$words\n")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        for part in ["voxtype record start --file=", "--no-auto-submit --no-smart-auto-submit", "slurp -o", "grim 100,200 640x480", "voxtype record stop --wait --json", "popup summon local.synapse in submap reset"] { c.want(part) }
+        c.wont("send ")
+        c.wont("upload ")
+        c.wont("attachment missing")
+        assert c.get("popup-text") == words
+        assert c.get("popup-file").ends_with("/screenshot.png")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: a tiny drag becomes the monitor" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "4000 10 3 2")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("grim 3072,0 1080x1920")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: a click gives the monitor slurp reports" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "0 0 3072 1728")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("grim 0,0 3072x1728")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Enter means no image" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.wont("grim ")
+        c.want("popup")
+        assert !c.has_file("popup-file")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Ctrl+V takes the clipboard image" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        c.clip("image/png", "img")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("paste")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        assert c.get("popup-file").ends_with(".png") && c.get("popup-file").contains("/.cache/synapse/clipboard/pasted-")
+        assert std.sys.Fs.read_text(c.get("popup-file"))? == "img"
+        assert c.get("popup-note").starts_with("Pasted file: pasted-") && c.get("popup-note").ends_with(".png (3 B)")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Ctrl+V with an empty clipboard, direct: box with the text" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("paste")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("The clipboard is empty.")
+        assert c.get("popup-note") == "The clipboard is empty."
+        c.want("popup")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Escape cancels all" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("escape")
+        assert ended(mut kid) == 0
+        c.want("voxtype cancel")
+        c.wont("popup")
+        c.wont("notify")
+        assert c.sh("ls \"$$XDG_RUNTIME_DIR/synapse\"").contains("run-") == false
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Escape that reached slurp cancels all" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "cancel")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 0
+        c.want("voxtype cancel")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Escape while recording" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        c.key("escape")
+        assert ended(mut kid) == 0
+        c.want("voxtype cancel")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Escape while transcribing" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slow", "5")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        c.key("enter")
+        c.until_log("record stop")
+        c.key("escape")
+        assert ended(mut kid) == 0
+        c.want("voxtype cancel")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: silence stops the recording" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("autostop", "1")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 0
+        c.wont("record stop")
+        c.want("popup")
+        assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: silence during the selection keeps the transcript" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("autostop", "0.2")
+        c.set("slurp-delay", "1")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 0
+        c.want("grim ")
+        c.want("popup")
+        c.wont("record stop")
+        assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Enter just after silence stopped it" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("autostop", "0.2")
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        nap(400)
+        c.key("enter")
+        c.key("enter")
+        assert ended(mut kid) == 0
+        assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+// ---- Clipboard ----
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: nothing reads the clipboard without Ctrl+V" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", "private")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        let _ = c.sh("synapse popup; synapse send --text x; synapse check")
+        c.wont("wl-paste")
+        c.wont("private")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: a copied file, direct: sent where it lies" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.copy_file("my notes.xyz", "hello")
+        assert c.paste_run(["capture", "--direct"])? == 0
+        c.want("upload [name=my%20notes.xyz] 5 bytes")
+        c.want("send agent [look at this] [up-1]")
+        c.wont("popup")
+        c.wont("grim ")
+        assert c.get("my notes.xyz") == "hello"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: a copied file is named in the box" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.copy_file("notes.txt", "hello")
+        assert c.paste_run(["capture"])? == 0
+        assert c.get("popup-file") == std.path.join(c.fake, "notes.txt")
+        assert c.get("popup-note") == "Pasted file: notes.txt (5 B)"
+        assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: several files, direct: box with the first and the count" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("a.txt", "a")
+        c.clip("text/uri-list", "file://${c.fake}/a.txt\r\nfile:///b.txt\r\nfile:///c.txt\r\n")
+        assert c.paste_run(["capture", "--direct"])? == 0
+        assert c.get("popup-file") == std.path.join(c.fake, "a.txt")
+        assert c.get("popup-note") == "Pasted file: a.txt (1 B)\n2 more copied files were left out."
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: a copied web address is text" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("clip-types", "text/uri-list\ntext/plain\n")
+        c.set("clip-text_uri-list", "https://example.com/\r\n")
+        c.set("clip-text_plain", "https://example.com/")
+        assert c.paste_run(["capture", "--direct"])? == 0
+        c.want("send agent [look at this\n\nClipboard:\nhttps://example.com/] [no file]")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: short text goes along with a screenshot, direct" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", "line one\nline two")
+        c.set("slurp-delay", "1.5")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("slurp ")
+        c.key("paste")
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("upload [name=screenshot.png]")
+        c.want("send agent [look at this\n\nClipboard:\nline one\nline two] [up-1]")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: short text is shown in the box" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", "\nline one\nline two")
+        assert c.paste_run(["capture"])? == 0
+        assert c.get("popup-text") == "look at this\n\nClipboard:\n\nline one\nline two"
+        assert c.get("popup-note") == "Pasted text: line one"
+        assert !c.has_file("popup-file")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: long text becomes clipboard.txt, direct" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", std.text.from_utf8(Vec.filled<u8>(16_384, 'a'))?)
+        assert c.paste_run(["capture", "--direct"])? == 0
+        c.want("upload [name=clipboard.txt] 16384 bytes")
+        c.want("send agent [look at this] [up-1]")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: long text and a screenshot, direct: box, because only one file fits" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", std.text.from_utf8(Vec.filled<u8>(20_000, 'a'))?)
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        c.key("paste")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        assert c.get("popup-file").ends_with("/clipboard.txt")
+        assert c.get("popup-note").contains("takes the place of screenshot.png")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: a file while recording replaces the screenshot" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.copy_file("notes.txt", "hello")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        c.key("paste")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("upload [name=notes.txt] 5 bytes")
+        c.wont("screenshot.png] ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: Ctrl+V while transcribing still counts" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", "late")
+        c.set("slow", "2")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        c.key("enter")
+        c.until_log("record stop")
+        c.key("paste")
+        assert ended(mut kid) == 0
+        c.want("Clipboard:\nlate] [up-1]")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: another type goes up as raw data" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("application/pdf", "%PDF")
+        assert c.paste_run(["capture", "--direct"])? == 0
+        c.want(".pdf] 4 bytes")
+        c.want("upload [name=pasted-")
+        assert c.get("upload") == "%PDF"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: a file over 15 MiB, direct: box with the reason" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let _ = c.sh("head -c 15728641 /dev/zero >\"$$FAKE/big.iso\"")
+        c.clip("text/uri-list", "file://${c.fake}/big.iso")
+        assert c.paste_run(["capture", "--direct"])? == 0
+        c.want("the limit is 15 MiB")
+        assert c.get("popup-note").contains("the limit is 15 MiB") && !c.has_file("popup-file")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: an unreadable file and no speech, direct: box with the reason" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.copy_file("locked.txt", "hello")
+        let _ = c.sh("chmod 000 \"$$FAKE/locked.txt\"")
+        c.set("speech", "")
+        assert c.paste_run(["capture", "--direct"])? == 0
+        assert c.get("popup-note").contains("permission denied")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "paste: the box cannot open: the pasted text is kept" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.clip("text/plain", "keep me")
+        c.set("popup-fails", "")
+        assert c.paste_run(["capture"])? == 3
+        assert c.sh("cat \"$$XDG_RUNTIME_DIR\"/synapse/run-*/clipboard.txt") == "keep me"
+        c.clean()
+    }
+}
+
+// ---- Direct ----
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: sends caption and file, then notifies" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("upload [name=screenshot.png] 3 bytes")
+        c.want("send agent [look at this] [up-1]")
+        c.want("notify Queued for agent")
+        c.wont("popup")
+        assert c.get("out").contains("{\"event\":\"sent\",\"id\":\"msg-1\",\"inbox\":\"agent\"}")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: without an image sends text" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("send agent [look at this] [no file]")
+        c.wont("upload ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: without speech: box with the image" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("speech", "")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("No speech was recognised.")
+        c.want("popup")
+        c.wont("send ")
+        assert c.has_file("popup-file")
+        c.wont("attachment missing")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: a blank-audio marker is not sent" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("speech", "[BLANK_AUDIO]\n")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("popup")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: a failed screenshot: box with the text" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("grim-fails", "")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("The screenshot failed.")
+        c.want("popup")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: a failed selection: box with the text" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "fail")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("slurp ")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("The selection failed.")
+        c.want("popup")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: exactly 16384 bytes is sent" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("speech", std.text.from_utf8(Vec.filled<u8>(16_384, 'a'))?)
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("send agent [aaa")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: over 16384 bytes: box (counts bytes, not letters)" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let long = ""
+        for _ in 0..8193 { long.push("ü") }
+        c.set("speech", long)
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("The text is 16386 bytes")
+        c.want("popup")
+        c.wont("send ")
+        assert c.get("popup-text") == long
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: nothing captured: notification only" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        c.set("speech", "")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        nap(500)
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("notify Nothing captured")
+        c.wont("popup")
+        c.wont("send ")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: rejected by Vein: box" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("vein-status", "422")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 0
+        c.want("send ")
+        c.want("popup")
+        assert !c.has_file("../home/.local/share/synapse/outbox")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: Vein is down: the message is in the outbox" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.write_config("http://127.0.0.1:9")?
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 2
+        c.want("Not sent to agent")
+        c.want("Cannot connect to Vein.")
+        c.wont("popup")
+        assert c.sh("cat \"$$HOME\"/.local/share/synapse/outbox/*/text.txt") == "look at this"
+        assert c.sh("cat \"$$HOME\"/.local/share/synapse/outbox/*/file/screenshot.png") == "png"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: the box cannot open: the capture is kept" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("popup-fails", "")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert c.speak_and_stop(mut kid) == 3
+        c.want("The capture is kept in")
+        assert c.sh("cat \"$$XDG_RUNTIME_DIR\"/synapse/run-*/screenshot.png") == "png"
+        assert c.sh("cat \"$$XDG_RUNTIME_DIR\"/synapse/run-*/transcript.txt") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: a slow send is never taken over" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("vein-delay", "1500")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        nap(300)
+        c.key("enter")
+        c.until("the send has begun") { => !(std.sys.Fs.exists(c.state("pid")) ?? true) }
+        assert c.sh("synapse capture").contains("already running")
+        assert ended(mut kid) == 0
+        c.want("send agent [look at this] [up-1]")
+        c.clean()
+    }
+}
+
+// ---- Runs ----
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: Voxtype is busy: its recording is left alone" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        std.sys.write_text(std.path.join(c.run, "voxtype/state"), "recording\n")?
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 0
+        c.wont("record start")
+        c.wont("voxtype cancel")
+        c.want("Voxtype is not ready")
+        c.want("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: Voxtype never starts" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("deaf", "")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 0
+        c.want("Voxtype did not start recording.")
+        c.want("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: a second press is ignored" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        assert c.sh("synapse capture; synapse capture --direct").contains("already running")
+        assert c.sh("grep -c '^slurp' \"$$FAKE/log\"") == "1"
+        assert c.get("submap").trim() == "synapse"
+        c.key("escape")
+        assert ended(mut kid) == 0
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: a run stuck for over 6 minutes is taken over" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        let _ = c.sh("touch -d '-355 seconds' \"$$XDG_RUNTIME_DIR/synapse/pid\"; synapse capture")
+        assert alive(mut kid)
+        let _ = c.sh("touch -d '-362 seconds' \"$$XDG_RUNTIME_DIR/synapse/pid\"")
+        let next = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move next)
+        c.until("the second slurp is up") { => c.sh("grep -c '^slurp' \"$$FAKE/log\"") == "2" }
+        assert ended(mut kid) == 1
+        assert c.get("submap").trim() == "synapse"
+        assert std.sys.Fs.read_text(c.state("pid"))?.trim() == "${next.pid()}"
+        c.key("escape")
+        assert ended(mut next) == 0
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: SIGTERM resets everything" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        std.sys.Process.kill(kid.pid().to_u64(), 15)?
+        assert ended(mut kid) == 1
+        c.want("voxtype cancel")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: after SIGKILL the next key resets the submap, and the next capture works" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        std.sys.Process.kill(kid.pid().to_u64(), 9)?
+        assert ended(mut kid) == 1009
+        assert c.get("submap").trim() == "synapse"
+        c.key("enter")
+        assert c.get("submap").trim() == "reset"
+        c.set("slurp", "0 0 50 50")
+        let next = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move next)
+        c.until_log("grim ")
+        c.want("voxtype cancel")
+        c.key("escape")
+        assert ended(mut next) == 0
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: the box is already open: nothing starts" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("box-open", "")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 0
+        c.want("already open")
+        c.wont("voxtype")
+        c.wont("submap synapse")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "runs: the submap is missing: stops before recording" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("no-submap", "")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        assert ended(mut kid) == 3
+        c.want("not set up")
+        c.wont("voxtype record")
+        c.clean()
+    }
+}
+
+// ---- The command line, over real HTTP ----
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "cli: send takes stdin or --text, and prints one line of JSON" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        assert c.sh("printf 'from stdin' | synapse send") == "{\"event\":\"sent\",\"id\":\"msg-1\",\"inbox\":\"agent\"}"
+        assert c.sh("synapse send --to ops --text 'hi there' </dev/null; echo $$?").ends_with("\n0")
+        c.want("send agent [from stdin] [no file]")
+        c.want("send ops [hi there] [no file]")
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "cli: a 15 MiB file goes up whole" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let _ = c.sh("head -c 15728640 /dev/urandom >\"$$FAKE/big file.log\"")
+        assert c.sh("synapse send --file \"$$FAKE/big file.log\" --text cap; echo $$?").ends_with("\n0")
+        c.want("upload [name=big%20file.log] 15728640 bytes")
+        assert c.sh("cmp \"$$FAKE/big file.log\" \"$$FAKE/upload\" && echo same") == "same"
+        c.want("send agent [cap] [up-1]")
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "cli: exit codes, and no network for a bad message" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        assert c.sh("synapse send --text ''; echo $$?").ends_with("\n1")
+        assert c.sh("synapse send --to 'a/b' --text x; echo $$?").ends_with("\n1")
+        assert c.sh("synapse send --file /nonexistent.png --text x; echo $$?").ends_with("\n1")
+        assert c.sh("synapse nonsense 2>/dev/null; echo $$?") == "1"
+        c.set("vein-status", "413")
+        let big = c.sh("synapse send --text x; echo $$?")
+        assert big.contains("too_large") && big.ends_with("\n1")
+        assert c.get("log").trim() == "send agent [x] [no file]"
+        let open = c.sh("chmod 644 \"$$HOME/.config/synapse/config.toml\"; synapse send --text x; echo $$?")
+        assert open.contains("chmod 600") && !open.contains("test-token") && open.ends_with("\n3")
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "cli: a saved message goes out before the next one" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("vein-status", "503")
+        assert c.sh("synapse send --text first; echo $$?").ends_with("\n2")
+        c.set("vein-status", "202")
+        c.set("log", "")
+        let said = c.sh("synapse send --text second")
+        assert said.contains("\"event\":\"retried\"") && said.contains("\"event\":\"sent\"")
+        assert c.get("log") == "send agent [first] [no file]\nsend agent [second] [no file]\n"
+        assert c.sh("synapse resend") == "{\"event\":\"outbox_empty\"}"
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "cli: two sends at once never send a saved message twice" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("vein-status", "503")
+        let _ = c.sh("synapse send --text saved")
+        c.set("vein-status", "202")
+        c.set("log", "")
+        c.set("vein-delay", "300")
+        let _ = c.sh("synapse send --text a & synapse send --text b & synapse resend & wait")
+        assert c.sh("grep -c 'send agent .saved.' \"$$FAKE/log\"") == "1"
+        c.want("[a]")
+        c.want("[b]")
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "cli: check, popup and paste" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let _ = c.sh("printf hello >\"$$FAKE/note.txt\"")
+        assert c.sh("synapse check --file \"$$FAKE/note.txt\"") == "{\"event\":\"ok\",\"inbox\":\"agent\",\"name\":\"note.txt\",\"size\":5}"
+        assert c.sh("cd \"$$FAKE\"; synapse popup --text-file note.txt --attach note.txt") == "{\"event\":\"popup\"}"
+        c.want("popup summon local.synapse")
+        assert c.get("popup-text") == "hello" && c.get("popup-file") == std.path.join(c.fake, "note.txt")
+        let _ = c.sh("synapse popup")
+        c.want("popup toggle local.synapse")
+        assert c.sh("synapse paste; echo $$?").contains("no_file")
+        c.clip("text/plain", "words")
+        assert c.sh("synapse paste; echo $$?").contains("no_file")
+        c.clip("image/png", "img")
+        assert c.sh("synapse paste").contains("\"event\":\"file\"")
+        c.clip("text/uri-list", "file://${c.fake}/note.txt\nfile:///b\n")
+        let pasted = c.sh("synapse paste")
+        assert pasted.contains("/note.txt\"") && pasted.contains("1 more copied file was left out.")
+        c.wont("send ")
+    }
+}

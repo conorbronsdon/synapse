@@ -1,0 +1,23 @@
+#!/bin/bash
+# Builds synapse and the stub Vein, then runs every test.
+#   tests/run            everything
+#   tests/run -k TEXT    only tests with TEXT in their name
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+out=$(mktemp -d "${TMPDIR:-/tmp}/synapse-tests.XXXXXX")
+trap 'rm -rf "$out"' EXIT
+mkdir "$out/bin" "$out/tmp"
+export BLOOD_CC=${BLOOD_CC:-$root/tools/clang}
+
+blood build -o "$out/bin/synapse" >"$out/build.log" 2>&1 &
+main=$!
+(cd tests/stub-vein && blood build -o "$out/bin/stub-vein") >"$out/vein.log" 2>&1 || { cat "$out/vein.log"; exit 1; }
+wait "$main" || { cat "$out/build.log"; exit 1; }
+
+# The binary under test sees the stubs and these few tools, and nothing else.
+cp tests/stubs/* "$out/bin/"
+for tool in bash cat chmod cmp cp grep head jq ls rm sleep touch; do ln -s "/usr/bin/$tool" "$out/bin/$tool"; done
+
+# The binary is not something Blood can see, so an earlier verdict must not be reused.
+SYNAPSE_TEST_BIN=$out/bin TMPDIR=$out/tmp BLOOD_NO_VERDICT_CACHE=1 blood test "$@"

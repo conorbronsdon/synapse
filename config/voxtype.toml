@@ -1,0 +1,7 @@
+# The two Voxtype settings Synapse counts on, for ~/.config/voxtype/config.toml.
+# They go into the [audio] section you already have. Restart Voxtype afterwards.
+[audio]
+# Synapse gives up on a recording after 430 s, so keep this well below that.
+max_duration_secs = 300
+# Silence ends the recording, so a direct capture needs only one key press.
+external_trigger_silence_timeout_secs = 10.0

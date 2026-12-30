@@ -1,0 +1,93 @@
+namespace synapse
+
+pub struct Config {
+    pub vein_url: str
+    pub inbox: str
+    pub token: str
+}
+
+/// Why the config can't be used, in one plain sentence. Never holds the token.
+@derive(std.Eq, std.Show)
+pub struct ConfigError { pub why: str }
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("SYNAPSE_CONFIG") ?? std.path.join(home(), ".config/synapse/config.toml")
+}
+
+/// The host of `http://host:port/...`, or `None` when the address hides one behind an `@`.
+priv fn http_host(url: str) -> Option<str> {
+    let rest: str = url["http://".len()..url.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let host: str = rest[0..end].clone()
+    if host.contains("@") { return .None }
+    let colon = host.find(":") ?? host.len()
+    .Some(host[0..colon].clone())
+}
+
+/// Vein must be https, so the token never travels in clear text. Plain http is only for this
+/// machine, where the tests run their stub Vein, and for the one tailnet host the config names in
+/// `plain_http_host`: WireGuard already encrypts that traffic.
+pub fn url_problem(url: str, plain_host: str) -> Option<str> {
+    if url.starts_with("https://") && url.len() > "https://".len() { return .None }
+    if url.starts_with("http://") {
+        let host: str = http_host(url) ?? ""
+        if host == "127.0.0.1" || host == "localhost" { return .None }
+        if !host.is_empty() && host == plain_host { return .None }
+        return .Some("vein_url must start with https:// (plain http is only allowed for this machine and for plain_http_host)")
+    }
+    .Some("vein_url must be an https:// address")
+}
+
+/// Inbox names go into the URL, so only plain ones are allowed.
+pub fn inbox_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !fine { return false }
+    }
+    true
+}
+
+/// Checks the text of a config file. `path` is only for the messages.
+pub fn parse_config(text: str, path: str) -> Config fails { ConfigError } {
+    // Only the place: a parser message could quote the line that holds the token.
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, .. } => fail ConfigError { why: "Config $path is not valid TOML (line $line, column $col)." },
+    }
+    let url: str = doc.get_str("vein_url") ?? ""
+    let inbox: str = doc.get_str("default_inbox") ?? "agent"
+    let token: str = doc.get_str("token") ?? ""
+    let plain_host: str = doc.get_str("plain_http_host") ?? ""
+    if !plain_host.is_empty() && !plain_host.ends_with(".ts.net") {
+        fail ConfigError { why: "plain_http_host must be a full Tailscale name ending in .ts.net. Fix it in $path." }
+    }
+    if url_problem(url, plain_host) is .Some(p) { fail ConfigError { why: "$p. Fix it in $path." } }
+    if !inbox_ok(inbox) { fail ConfigError { why: "default_inbox may only hold letters, digits, - and _. Fix it in $path." } }
+    if token.trim().is_empty() { fail ConfigError { why: "The token is empty. Paste your Vein token into $path." } }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    Config { vein_url: url, inbox, token: token.trim() }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let path = config_path()
+    let st = stat_target(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { why: "No config at $path. Create it with vein_url, default_inbox and token, mode 0600." },
+    }
+    if !(st.kind is .File) { fail ConfigError { why: "Config $path is not a file." } }
+    if (st.mode & 0o077) != 0 {
+        fail ConfigError { why: "Config $path can be read by other users, and it holds your token. Run: chmod 600 $path" }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail ConfigError { why: "Cannot read $path: ${io_why(kind)}." },
+        std.Malformed { .. } => fail ConfigError { why: "Config $path is not valid UTF-8." },
+    }
+    parse_config(text, path)?
+}

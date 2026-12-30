@@ -1,0 +1,172 @@
+namespace synapse
+
+/// How a send ended.
+@derive(std.Eq, std.Show)
+pub enum Outcome {
+    Sent { id: str },
+    /// Not sent, but safe in the outbox.
+    Saved { dir: str, kind: str, why: str, auto_retry: bool },
+    /// Not sent and not saved.
+    Lost { why: str },
+    /// Refused. Nothing was saved, because sending it again won't help.
+    Refused { kind: str, why: str },
+}
+
+/// What to do about a failure: its name in the output, keep it in the outbox, retry it unasked.
+pub struct Verdict {
+    pub kind: str
+    pub why: str
+    pub keep: bool
+    pub auto_retry: bool
+    /// The cause would hit every other entry too, so a retry pass stops here.
+    pub everywhere: bool
+}
+
+pub fn judge(e: SendError) -> Verdict {
+    match e {
+        .Network { why } => Verdict { kind: "network", why: why.clone(), keep: true, auto_retry: true, everywhere: true },
+        // A plain 500 may be about this one message, so it must not hold up the others.
+        .Busy { status, why } => Verdict { kind: "server", why: why.clone(), keep: true, auto_retry: true, everywhere: status != 500 },
+        .Auth { why, .. } => Verdict { kind: "auth", why: why.clone(), keep: true, auto_retry: false, everywhere: true },
+        // Kept, but a retry could deliver it twice, so a person decides.
+        .Unclear { why } => Verdict { kind: "unclear", why: why.clone(), keep: true, auto_retry: false, everywhere: false },
+        .TooLarge { why } => Verdict { kind: "too_large", why: why.clone(), keep: false, auto_retry: false, everywhere: false },
+        .Refused { why, .. } => Verdict { kind: "refused", why: why.clone(), keep: false, auto_retry: false, everywhere: false },
+        .File { why } => Verdict { kind: "file", why: why.clone(), keep: false, auto_retry: false, everywhere: false },
+    }
+}
+
+/// Sends one outbox entry. Answers whether to go on with the next one.
+priv fn send_entry(cfg: Config, dir: str, unasked: bool) -> bool
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let e = outbox_load(dir) catch {
+        Rejected { why } => {
+            emit(Event { event: "retry_skipped", entry: .Some(dir.clone()), kind: .Some("damaged"), reason: .Some(why.clone()) })
+            return true
+        },
+    }
+    if unasked && !e.meta.auto_retry { return true }
+    let bad: Option<str> = try { check_message(e.message)?; .None } catch { Rejected { why } => .Some(why.clone()) }
+    if bad is .Some(why) {
+        outbox_failed(e, why, false)
+        emit(Event { event: "retry_failed", entry: .Some(dir.clone()), kind: .Some("rejected"), reason: .Some(why.clone()), auto_retry: .Some(false) })
+        return true
+    }
+    match try deliver(cfg, e.message) {
+        .Ok(id) => {
+            outbox_done(dir)
+            emit(Event { event: "retried", id: .Some(id.clone()), inbox: .Some(e.message.inbox.clone()), entry: .Some(dir.clone()) })
+            true
+        },
+        .Err(err) => {
+            let v = judge(err)
+            outbox_failed(e, v.why, v.auto_retry)
+            emit(Event { event: "retry_failed", entry: .Some(dir.clone()), kind: .Some(v.kind.clone()), reason: .Some(v.why.clone()), auto_retry: .Some(v.auto_retry) })
+            !v.everywhere
+        },
+    }
+}
+
+/// Retries what may be retried, oldest first. If another Synapse is already at it, leaves it to
+/// that one, so no entry is sent twice.
+pub fn drain(cfg: Config) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if outbox_list().is_empty() { return }
+    let got = std.sys.Fs.try_lock_path(std.path.join(outbox_root(), "outbox")) catch {
+        std.sys.IoError { path, kind } => {
+            emit(Event { event: "retry_skipped", kind: .Some("outbox"), reason: .Some("Cannot lock the outbox: $path: ${io_why(kind)}.") })
+            return
+        },
+    }
+    let .Some(lock) = move got else { return }
+    // Listed again: the lock's last holder may just have emptied it.
+    for dir in outbox_list() {
+        if !send_entry(cfg, dir, true) { break }
+    }
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// The outbox first, then this message. The message must have passed `check_message`.
+pub fn send_message(cfg: Config, m: Message) -> Outcome
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    drain(cfg)
+    match try deliver(cfg, m) {
+        .Ok(id) => .Sent { id: id.clone() },
+        .Err(err) => {
+            let v = judge(err)
+            if !v.keep { return .Refused { kind: v.kind.clone(), why: v.why.clone() } }
+            match try outbox_save(m, v.why, v.auto_retry) {
+                .Ok(dir) => .Saved { dir: dir.clone(), kind: v.kind.clone(), why: v.why.clone(), auto_retry: v.auto_retry },
+                .Err(io) => .Lost { why: "${v.why} It could not be saved either: ${io_text(io)}." },
+            }
+        },
+    }
+}
+
+/// Prints how a send ended and answers the exit code for it.
+pub fn report(o: Outcome, inbox: str) -> u8 needs { std.sys.Stdio } {
+    match o {
+        .Sent { id } => {
+            emit(Event { event: "sent", id: .Some(id.clone()), inbox: .Some(inbox.clone()) })
+            EXIT_OK
+        },
+        .Saved { dir, kind, why, auto_retry } => {
+            emit(Event { event: "saved", inbox: .Some(inbox.clone()), entry: .Some(dir.clone()), kind: .Some(kind.clone()), reason: .Some(why.clone()), auto_retry: .Some(auto_retry) })
+            EXIT_NOT_SENT
+        },
+        .Lost { why } => {
+            emit(Event { event: "lost", inbox: .Some(inbox.clone()), reason: .Some(why.clone()) })
+            EXIT_NOT_SENT
+        },
+        .Refused { kind, why } => {
+            emit(Event { event: "rejected", inbox: .Some(inbox.clone()), kind: .Some(kind.clone()), reason: .Some(why.clone()) })
+            EXIT_REJECTED
+        },
+    }
+}
+
+pub fn rejected(why: str) -> u8 needs { std.sys.Stdio } {
+    emit(Event { event: "rejected", kind: .Some("input"), reason: .Some(why.clone()) })
+    EXIT_REJECTED
+}
+
+pub fn config_problem(why: str) -> u8 needs { std.sys.Stdio } {
+    emit(Event { event: "config_error", reason: .Some(why.clone()) })
+    EXIT_CONFIG
+}
+
+/// `synapse resend [entry]`: one entry, or all of them, oldest first, whatever they failed on.
+pub fn resend(cfg: Config, which: Option<str>) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let root = outbox_root()
+    let dirs: Vec<str> = []
+    if which is .Some(w) {
+        // Only entries of our own outbox: a sent one is deleted.
+        let dir = std.path.join(root, file_name(w))
+        if file_name(w).starts_with(".") || !(std.sys.Fs.exists(dir) ?? false) { return rejected("No outbox entry ${file_name(w)} in $root.") }
+        dirs.push(dir)
+    } else {
+        dirs = outbox_list()
+    }
+    if dirs.is_empty() {
+        emit(Event.new("outbox_empty"))
+        return EXIT_OK
+    }
+    let lock = std.sys.Fs.lock_path_within(std.path.join(root, "outbox"), std.time.seconds(30)) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .TimedOut { "Another synapse is working on the outbox." } else { "Cannot lock the outbox: ${io_why(kind)}." }
+            emit(Event { event: "busy", reason: .Some(why) })
+            return EXIT_NOT_SENT
+        },
+    }
+    for dir in dirs {
+        // Someone else may have sent it while we waited for the lock.
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        if !send_entry(cfg, dir, false) { break }
+    }
+    std.sys.Fs.Lock.release(move lock)
+    let left = false
+    for dir in dirs {
+        if std.sys.Fs.exists(dir) ?? false { left = true }
+    }
+    if left { EXIT_NOT_SENT } else { EXIT_OK }
+}

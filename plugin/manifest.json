@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "local.synapse",
+  "name": "Synapse",
+  "version": "0.1.0",
+  "author": "jamesthelivingplanet",
+  "description": "A box for sending a message or one file to an agent's inbox via synapse",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "ui/Synapse.qml"
+  }
+}

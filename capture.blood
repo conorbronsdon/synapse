@@ -1,0 +1,675 @@
+/// One-key capture: speak while picking a screenshot, then check the result in the box, or send
+/// it straight away with `--direct`.
+///
+/// The recording starts first, so nothing said while picking is lost. Keys come from the
+/// `synapse` submap through `synapse capture key`, and mean different things at each step.
+///
+/// Everything lives in `$XDG_RUNTIME_DIR/synapse`:
+/// - `.run.lock`: a kernel lock held for the whole run, so a run that dies gives it back
+/// - `pid`: who holds it; rewritten at every step, so its age says how long nothing happened.
+///   Gone once the result is being sent: a run in that phase is never taken over
+/// - `voice`: there while a recording is ours, so the next run can cancel one left behind
+/// - `keys`: one line per key press, appended
+/// - `run-*`: the pieces of one capture, kept a day because the box sends the screenshot from there
+namespace synapse
+
+priv const STALE_NS: i64 = 360_000_000_000 // a run that did nothing for this long is stuck
+priv const TICK_NS: u64 = 50_000_000
+priv const START_SECS: u64 = 5 // for Voxtype to begin recording
+priv const VOICE_SECS: u64 = 430 // Voxtype's 300 s cap, plus time to transcribe
+priv const STOP_SECS: u64 = 120 // to transcribe after Enter
+priv const SELECT_SECS: u64 = 330 // an abandoned selection
+priv const PASTED_TEXT: str = "clipboard.txt"
+priv const TINY_PX: i64 = 10 // a drag smaller than this both ways is a click
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+@derive(Copy, Eq)
+priv enum Key { Enter, Escape, Paste, Quit }
+
+@derive(Copy, Eq)
+priv enum Voice { Off, Recording, Stopping, Done }
+
+/// What to do after a step: go on, drop everything (Escape), or stop because of a signal.
+@derive(Copy, Eq)
+priv enum Flow { Go, Cancel, Quit }
+
+/// One capture on its way.
+priv struct Run {
+    state: str
+    dir: str
+    keys_at: u64
+    voice: Voice
+    voice_seen: bool
+    voice_idle_at: Option<u64>
+    voice_began: u64
+    voice_problem: str
+    text: str
+    image: Option<str>
+    image_problem: str
+    /// Pasted text. It joins `text` at the end, because the transcript comes last.
+    pasted: str
+    /// The name and size of a pasted file.
+    pasted_file: str
+    left_out: u64
+    paste_problem: str
+    /// What the box says about the paste.
+    note: str
+}
+
+/// `hyprctl monitors -j`, as far as we need it.
+@derive(std.Json)
+pub struct Monitor {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub scale: f64
+    pub transform: i64
+    pub mirrorOf: Option<str>
+}
+
+/// An area on the screen, in layout coordinates.
+@derive(Copy, std.Eq, std.Show)
+pub struct Area { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+/// Voxtype's result, from `--json` or from the `.done` file.
+@derive(std.Json)
+priv struct VoiceReply { status: Option<str>, message: Option<str> }
+
+pub fn capture_state_dir() -> str needs { std.sys.Env } fails { Rejected } {
+    let .Some(d) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { fail Rejected { why: "XDG_RUNTIME_DIR is not set." } }
+    std.path.join(d, "synapse")
+}
+
+/// The "x y w h" that slurp prints.
+pub fn parse_area(s: str) -> Option<Area> {
+    let parts: Vec<i64> = []
+    for p in s.trim().split(" ") {
+        let n: Option<i64> = try std.num.parse_i64(p)
+        parts.push(n ?? return .None)
+    }
+    if parts.len() != 4 { return .None }
+    .Some(Area { x: parts[0], y: parts[1], w: parts[2], h: parts[3] })
+}
+
+pub fn is_click(a: Area) -> bool { a.w < TINY_PX && a.h < TINY_PX }
+
+/// The monitor under a point.
+pub fn monitor_at(all: Vec<Monitor>, x: i64, y: i64) -> Option<Area> {
+    for m in all {
+        if (m.mirrorOf.clone() ?? "none") != "none" { continue }
+        let turned = m.transform % 2 == 1
+        let w = ((if turned { m.height } else { m.width }).to_f64() / m.scale).to_i64()
+        let h = ((if turned { m.width } else { m.height }).to_f64() / m.scale).to_i64()
+        if x >= m.x && x < m.x + w && y >= m.y && y < m.y + h { return .Some(Area { x: m.x, y: m.y, w, h }) }
+    }
+    .None
+}
+
+/// Whisper's way of saying it heard nothing, such as `[BLANK_AUDIO]` or `(silence)`.
+pub fn is_blank_marker(t: str) -> bool {
+    if t.len() < 3 { return false }
+    let first = t.byte(0)
+    let last = t.byte(t.len() - 1)
+    if !((first == '[' || first == '(') && (last == ']' || last == ')')) { return false }
+    for i in 1..t.len() - 1 {
+        let b = t.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ' ') { return false }
+    }
+    true
+}
+
+priv fn secs_since(t: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - t) / 1_000_000_000 }
+
+/// Switches Hyprland's submap. False when Hyprland says no, such as for a missing one.
+priv fn set_submap(name: str) -> bool needs { std.sys.Process } {
+    run_tool("hyprctl", ["eval", "hl.dispatch(hl.dsp.submap(\"$name\"))"], 5).ok
+}
+
+priv fn box_is_open() -> bool needs { std.sys.Process } {
+    run_tool("hyprctl", ["layers", "-j"], 5).out.replace(" ", "").contains("\"namespace\":\"synapse\"")
+}
+
+// ---- Lock ----
+
+priv fn read_pid(state: str) -> u64 needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(std.path.join(state, "pid")) ?? ""
+    std.num.parse_u64(raw.trim()) ?? 0
+}
+
+/// Every step gets its own six minutes, so a long run never looks stuck.
+priv fn touch_lock(state: str) needs { std.sys.Fs, std.sys.Process } {
+    std.sys.write_text(std.path.join(state, "pid"), "${std.sys.Process.pid()}\n") ?? ()
+}
+
+priv fn try_run_lock(state: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.try_lock_path(std.path.join(state, "run"))?
+}
+
+/// Takes the run lock, or answers `None` when another run is busy. A run older than six minutes
+/// is told to stop, and then made to.
+priv fn acquire(state: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if try_run_lock(state)? is .Some(lock) { return .Some(move lock) }
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(state, "pid"))
+    let .Some(s) = st else { return .None }
+    let age = std.sys.Clock.wall().ns - s.modified.ns
+    let pid = read_pid(state)
+    if age <= STALE_NS || pid == 0 { return .None }
+    log_journal("taking over from stuck run $pid (${age / 1_000_000_000} s old)")
+    std.sys.Process.kill(pid, 15) ?? ()
+    for _ in 0..30 {
+        std.time.sleep(std.time.millis(100))
+        if try_run_lock(state)? is .Some(lock) { return .Some(move lock) }
+    }
+    // Still held, and still by the same run: it ignored the request.
+    if read_pid(state) == pid { std.sys.Process.kill(pid, 9) ?? () }
+    std.time.sleep(std.time.millis(300))
+    try_run_lock(state)?
+}
+
+// ---- Keys ----
+
+/// Waits one tick for a signal, then looks for the next key press.
+priv fn next_key(mut r: Run, w: std.sys.SignalWatcher) -> Option<Key> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    let got: Option<std.sys.Signal> = std.sys.Signals.wait(w, .Some(TICK_NS)) catch {
+        // Keep polling the keys. Without a pause this would spin.
+        std.sys.IoError { .. } => {
+            std.time.sleep(std.time.millis(50))
+            .None
+        },
+    }
+    if got.is_some() { return .Some(.Quit) }
+    let all: Vec<u8> = std.sys.Fs.read(std.path.join(r.state, "keys")) ?? []
+    let from = r.keys_at
+    for i in from..all.len() {
+        // Only whole lines count.
+        if all[i] != '\n' { continue }
+        let word: str = std.bytes.to_str(all.view_of()[from..i]) ?? ""
+        r.keys_at = i + 1
+        return match word {
+            "enter" => .Some(.Enter),
+            "escape" => .Some(.Escape),
+            "paste" => .Some(.Paste),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// `synapse capture key <word>`, run by the submap. Without a run to talk to, the submap is a
+/// leftover from one that was killed, so the normal keys come back.
+pub fn press_key(word: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let state = capture_state_dir() catch { Rejected { why } => return rejected(why) }
+    try {
+        make_private_dir(state)?
+        if try_run_lock(state)? is .Some(lock) {
+            std.sys.Fs.Lock.release(move lock)
+            let _ = set_submap("reset")
+            emit(Event.new("reset"))
+            return EXIT_OK
+        }
+        let fd = std.sys.Fs.open(std.path.join(state, "keys"), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$word\n")?
+    } catch {
+        std.sys.IoError { path, kind } => return rejected("$path: ${io_why(kind)}"),
+    }
+    emit(Event.new("key"))
+    EXIT_OK
+}
+
+// ---- Voice ----
+
+priv fn read_reply(path: str) -> VoiceReply needs { std.sys.Fs } {
+    let raw: str = std.sys.Fs.read_text(path) ?? ""
+    std.json.decode<VoiceReply>(raw) ?? VoiceReply { status: .None, message: .None }
+}
+
+/// Why there is no transcript. Unused when there is one.
+priv fn reply_problem(v: VoiceReply) -> str {
+    let status: str = v.status.clone() ?? ""
+    if status == "ok" || status == "empty" { return "No speech was recognised." }
+    "Transcription failed: ${v.message.clone() ?? "no result from Voxtype"}."
+}
+
+priv fn voice_done(mut r: Run, problem: str) needs { std.sys.Fs, std.sys.Process } {
+    r.voice = .Done
+    std.sys.Fs.remove(std.path.join(r.state, "voice")) ?? ()
+    touch_lock(r.state)
+    let raw: Vec<u8> = std.sys.Fs.read(std.path.join(r.dir, "transcript.txt")) ?? []
+    r.text = std.sys.decode_utf8_lossy(raw).trim()
+    if is_blank_marker(r.text) { r.text = "" }
+    r.voice_problem = if r.text.is_empty() { problem.clone() } else { "" }
+}
+
+priv fn cancel_voice() needs { std.sys.Process } {
+    let _ = run_tool("voxtype", ["record", "cancel"], 5)
+}
+
+priv fn start_voice(mut r: Run) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // A recording that isn't ours would be redirected to our file, so only start from idle. The
+    // short wait covers a cancel that is still settling.
+    let status = ""
+    for _ in 0..10 {
+        status = run_tool("voxtype", ["status"], 5).out.trim()
+        if status == "idle" { break }
+        std.time.sleep(std.time.millis(100))
+    }
+    if status != "idle" {
+        voice_done(mut r, "Voxtype is not ready (${if status.is_empty() { "no answer" } else { status }}).")
+        return
+    }
+    let file = std.path.join(r.dir, "transcript.txt")
+    // Marked first: if we die right here, the next run still cancels the recording.
+    std.sys.write_text(std.path.join(r.state, "voice"), "") ?? ()
+    if !run_tool("voxtype", ["record", "start", "--file=$file", "--no-auto-submit", "--no-smart-auto-submit"], 10).ok {
+        voice_done(mut r, "Voxtype could not start recording.")
+        return
+    }
+    r.voice = .Recording
+    r.voice_began = std.sys.Clock.now()
+}
+
+priv fn voxtype_state() -> str needs { std.sys.Env, std.sys.Fs } {
+    let run: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let raw: str = std.sys.Fs.read_text(std.path.join(run, "voxtype/state")) ?? ""
+    raw.trim()
+}
+
+priv fn done_file(r: Run) -> str { std.path.join(r.dir, "transcript.txt.done") }
+
+/// Voxtype may end the recording itself (silence, or its time limit), so its completion record
+/// is watched all the time, also during the selection.
+priv fn poll_voice(mut r: Run) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if r.voice != .Recording { return }
+    if std.sys.Fs.exists(done_file(r)) ?? false {
+        voice_done(mut r, reply_problem(read_reply(done_file(r))))
+        return
+    }
+    let state = voxtype_state()
+    if state != "idle" && !state.is_empty() {
+        r.voice_seen = true
+        r.voice_idle_at = .None
+    } else if r.voice_seen {
+        // Idle without a record: it ended without a transcript.
+        if r.voice_idle_at is .Some(at) {
+            if secs_since(at) >= 2 { voice_done(mut r, "No speech was recognised.") }
+        } else {
+            r.voice_idle_at = .Some(std.sys.Clock.now())
+        }
+    } else if secs_since(r.voice_began) >= START_SECS {
+        cancel_voice()
+        voice_done(mut r, "Voxtype did not start recording.")
+    }
+    if r.voice == .Recording && secs_since(r.voice_began) >= VOICE_SECS {
+        cancel_voice()
+        voice_done(mut r, "Voxtype did not finish.")
+    }
+}
+
+/// Ends the recording and waits for the transcript. Escape still cancels.
+priv fn stop_voice(mut r: Run, w: std.sys.SignalWatcher) -> Flow
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    // `--wait` deletes the completion record before it signals, so it must not run when Voxtype
+    // has already ended the recording. poll_voice picks that up.
+    if (std.sys.Fs.exists(done_file(r)) ?? false) || voxtype_state() == "transcribing" { return .Go }
+    let result = std.path.join(r.dir, "result.json")
+    let c = std.sys.command("voxtype")
+    c.args = ["record", "stop", "--wait", "--json", "--wait-file", std.path.join(r.dir, "transcript.txt")]
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: result.clone() }, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    r.voice = .Stopping
+    touch_lock(r.state)
+    let began = std.sys.Clock.now()
+    let flow: Flow = .Go
+    try {
+        let kid = std.sys.spawn_io(c, opts)?
+        defer std.sys.IoChild.abort(move kid)
+        while kid.try_wait()?.is_none() {
+            let key = next_key(mut r, w)
+            if key == .Some(.Escape) {
+                flow = .Cancel
+                break
+            }
+            if key == .Some(.Quit) {
+                flow = .Quit
+                break
+            }
+            if key == .Some(.Paste) { let _ = take_paste(mut r) }
+            if secs_since(began) >= STOP_SECS {
+                cancel_voice()
+                break
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log_journal("cannot run voxtype record stop: ${io_why(kind)}")
+            cancel_voice()
+        },
+    }
+    if flow == .Go { voice_done(mut r, reply_problem(read_reply(result))) }
+    flow
+}
+
+// ---- Clipboard ----
+
+@derive(Copy, Eq)
+priv enum Pasted { Text, File, Nothing }
+
+/// Ctrl+V: the only place in a capture that reads the clipboard. A file takes the screenshot's
+/// place, text goes along with it, and a failed paste changes neither. Of two pastes of a kind,
+/// the last one counts.
+priv fn take_paste(mut r: Run) -> Pasted needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    r.paste_problem = ""
+    let clip = read_clipboard() catch {
+        Rejected { why } => {
+            r.paste_problem = why.clone()
+            return .Nothing
+        },
+    }
+    match clip {
+        .Text { text } => {
+            // Saved at once: it is the attachment if it is too long, and the copy to go back to if
+            // the box can't open.
+            std.sys.write_text(std.path.join(r.dir, PASTED_TEXT), text) catch {
+                std.sys.IoError { kind, .. } => {
+                    r.paste_problem = "Could not save the pasted text: ${io_why(kind)}."
+                    return .Nothing
+                },
+            }
+            r.pasted = text.clone()
+            .Text
+        },
+        .File { path, size, left_out } => {
+            r.image = .Some(path.clone())
+            r.image_problem = ""
+            r.pasted_file = "${file_name(path)} (${human(size)})"
+            r.left_out = left_out
+            .File
+        },
+    }
+}
+
+/// The message with the pasted text under its own line.
+pub fn with_pasted(said: str, pasted: str) -> str {
+    if said.is_empty() { "Clipboard:\n$pasted" } else { "$said\n\nClipboard:\n$pasted" }
+}
+
+/// Puts the paste into the message, writes the note for the box, and answers what the user
+/// should look at before it is sent.
+priv fn join_paste(mut r: Run) -> Vec<str> {
+    let problems: Vec<str> = []
+    let notes: Vec<str> = []
+    let whole = with_pasted(r.text, r.pasted)
+    let as_file = !r.pasted.is_empty() && whole.len() > MAX_TEXT
+    if as_file {
+        // One file per message, so whatever was attached makes room.
+        notes.push("Pasted text, attached as $PASTED_TEXT (${human(r.pasted.len())}): ${first_line(r.pasted)}")
+        if r.image is .Some(old) { problems.push("The pasted text is too long for the message and takes the place of ${file_name(old)}.") }
+        r.image = .Some(std.path.join(r.dir, PASTED_TEXT))
+    } else {
+        if !r.pasted.is_empty() {
+            notes.push("Pasted text: ${first_line(r.pasted)}")
+            r.text = whole
+        }
+        if !r.pasted_file.is_empty() { notes.push("Pasted file: ${r.pasted_file}") }
+        if r.left_out > 0 { problems.push(left_out_note(r.left_out)) }
+    }
+    if !r.paste_problem.is_empty() { problems.push(r.paste_problem.clone()) }
+    for p in problems { notes.push(p.clone()) }
+    r.note = std.text.join(notes, "\n")
+    problems
+}
+
+// ---- Image ----
+
+priv enum Picked { Area, NoImage, Paste, Failed { why: str }, Leave { flow: Flow } }
+
+/// Shows slurp and waits for a click, a drag or a key.
+priv fn pick_area(mut r: Run, w: std.sys.SignalWatcher) -> Picked
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let c = std.sys.command("slurp")
+    c.args = ["-o", "-f", "%x %y %w %h"]
+    let errors = std.path.join(r.dir, "slurp.err")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: std.path.join(r.dir, "geometry") }, stderr: .File { path: errors.clone() },
+        ..std.sys.SpawnOptions.piped()
+    }
+    let began = std.sys.Clock.now()
+    let kid = std.sys.spawn_io(c, opts)?
+    // Every way out takes the overlay down first.
+    defer std.sys.IoChild.abort(move kid)
+    while true {
+        if kid.try_wait()? is .Some(exit) {
+            if exit is .Code { code: 0 } { return .Area }
+            let said: str = std.sys.Fs.read_text(errors) ?? ""
+            // Escape reached slurp itself, after the spare key reset the submap.
+            if said.contains("selection cancelled") { return .Leave { flow: .Cancel } }
+            log_journal("slurp ended with $exit: ${said.trim()}")
+            return .Failed { why: "The selection failed." }
+        }
+        let key = next_key(mut r, w)
+        poll_voice(mut r)
+        match key {
+            .Some(.Enter) => return .NoImage,
+            // Pasted text leaves the selection up: a screenshot can still go along.
+            .Some(.Paste) => if take_paste(mut r) != .Text { return .Paste },
+            .Some(.Escape) => return .Leave { flow: .Cancel },
+            .Some(.Quit) => return .Leave { flow: .Quit },
+            .None => {},
+        }
+        if secs_since(began) >= SELECT_SECS { return .Failed { why: "No area was selected in time." } }
+    }
+    .NoImage
+}
+
+priv fn take_screenshot(mut r: Run) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let raw: str = std.sys.Fs.read_text(std.path.join(r.dir, "geometry")) ?? ""
+    let .Some(area) = parse_area(raw) else {
+        log_journal("slurp printed \"${raw.trim()}\"")
+        r.image_problem = "The selection failed."
+        return
+    }
+    let a = area
+    if is_click(a) {
+        let all: Vec<Monitor> = std.json.decode<Vec<Monitor>>(run_tool("hyprctl", ["monitors", "-j"], 5).out) ?? []
+        if monitor_at(all, a.x, a.y) is .Some(m) { a = m }
+    }
+    std.time.sleep(std.time.millis(100)) // for a frame without slurp's overlay
+    let file = std.path.join(r.dir, "screenshot.png")
+    let where = "${a.x},${a.y} ${a.w}x${a.h}"
+    let shot = run_tool("grim", ["-g", where.clone(), file.clone()], 15)
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+    let size: u64 = if st is .Some(s) { s.len } else { 0 }
+    if shot.ok && size > 0 {
+        r.image = .Some(file)
+    } else {
+        r.image_problem = "The screenshot failed."
+        log_journal("grim failed for $where: ${shot.err.trim()}")
+    }
+}
+
+priv fn select_image(mut r: Run, w: std.sys.SignalWatcher) -> Flow
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let picked = pick_area(mut r, w) catch {
+        std.sys.IoError { kind, .. } => {
+            log_journal("cannot run slurp: ${io_why(kind)}")
+            Picked.Failed { why: "The selection failed." }
+        },
+    }
+    match picked {
+        .Area => take_screenshot(mut r),
+        .NoImage | .Paste => {},
+        .Failed { why } => { r.image_problem = why.clone() },
+        .Leave { flow } => return flow,
+    }
+    .Go
+}
+
+// ---- Result ----
+
+/// Opens the box with what we have. If even that fails, the capture stays on disk.
+priv fn open_box(r: Run, problem: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if !problem.is_empty() { notify("Check before sending", problem, false) }
+    let p = Prefill { text: if r.text.is_empty() { .None } else { .Some(r.text.clone()) }, file: r.image.clone(), note: if r.note.is_empty() { .None } else { .Some(r.note.clone()) } }
+    try { open_popup(p)? } catch {
+        Rejected { why } => {
+            notify("Could not open the Synapse box", "The capture is kept in ${r.dir}", true)
+            emit(Event { event: "popup_failed", reason: .Some(why.clone()), path: .Some(r.dir.clone()) })
+            return EXIT_CONFIG
+        },
+    }
+    emit(Event { event: "popup", reason: if problem.is_empty() { .None } else { .Some(problem.clone()) } })
+    EXIT_OK
+}
+
+priv fn drop_run(r: Run) needs { std.sys.Fs } { std.sys.Fs.remove_tree(r.dir) ?? () }
+
+priv fn send_direct(r: Run) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let cfg = load_config() catch { ConfigError { why } => return open_box(r, why) }
+    let m = Message { inbox: cfg.inbox.clone(), text: r.text.clone(), file: r.image.clone() }
+    try { check_message(m)? } catch { Rejected { why } => return open_box(r, why) }
+    let o = send_message(cfg, m)
+    match o {
+        .Sent { .. } => {
+            notify("Queued for ${cfg.inbox}", "", false)
+            drop_run(r)
+        },
+        .Saved { why, auto_retry, .. } => {
+            notify("Not sent to ${cfg.inbox}", "$why ${if auto_retry { "Saved. It goes out with your next message." } else { "Saved. Send it with: synapse resend" }}", true)
+            drop_run(r)
+        },
+        .Lost { why } => notify("Not sent to ${cfg.inbox}", "$why The capture is kept in ${r.dir}", true),
+        .Refused { why, .. } => return open_box(r, why),
+    }
+    report(o, cfg.inbox)
+}
+
+priv fn finish(mut r: Run, direct: bool) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let problems: Vec<str> = []
+    if !r.voice_problem.is_empty() { problems.push(r.voice_problem.clone()) }
+    if !r.image_problem.is_empty() { problems.push(r.image_problem.clone()) }
+    let odd = join_paste(mut r)
+    for p in odd { problems.push(p.clone()) }
+    // A paste that failed for a reason opens the box, so the reason can be read there.
+    let no_paste = r.paste_problem.is_empty() || r.paste_problem == EMPTY_CLIPBOARD
+    if r.text.is_empty() && r.image.is_none() && no_paste {
+        let why = std.text.join(problems, " ")
+        notify("Nothing captured", why, false)
+        drop_run(r)
+        emit(Event { event: "nothing", reason: .Some(why) })
+        return EXIT_OK
+    }
+    if r.text.len() > MAX_TEXT { problems.push("The text is ${r.text.len()} bytes; the limit is $MAX_TEXT.") }
+    if direct && problems.is_empty() { send_direct(r) } else { open_box(r, std.text.join(problems, " ")) }
+}
+
+// ---- The run ----
+
+/// Old captures go after a day: until then the box may still need the screenshot.
+priv fn prune_runs(state: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(state) ?? []
+    for e in all {
+        if !(e.kind is .Dir) || !e.name.starts_with("run-") { continue }
+        let path = std.path.join(state, e.name)
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if st is .Some(s) {
+            if now - s.modified.ns > DAY_NS { std.sys.Fs.remove_tree(path) ?? () }
+        }
+    }
+}
+
+/// Voice and image, until both are there or the user changes their mind.
+priv fn collect(mut r: Run, w: std.sys.SignalWatcher) -> Flow
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    start_voice(mut r)
+    let flow = select_image(mut r, w)
+    if flow != .Go { return flow }
+    while r.voice != .Done {
+        let key = next_key(mut r, w)
+        poll_voice(mut r)
+        if r.voice == .Done { break }
+        match key {
+            .Some(.Enter) => {
+                let stopped = stop_voice(mut r, w)
+                if stopped != .Go { return stopped }
+            },
+            .Some(.Escape) => return .Cancel,
+            .Some(.Quit) => return .Quit,
+            .Some(.Paste) => { let _ = take_paste(mut r) },
+            .None => {},
+        }
+    }
+    .Go
+}
+
+priv fn run_locked(state: str, direct: bool, w: std.sys.SignalWatcher) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    // The last run died with a recording of ours still going.
+    if std.sys.Fs.exists(std.path.join(state, "voice"))? {
+        cancel_voice()
+        std.sys.Fs.remove(std.path.join(state, "voice"))?
+    }
+    std.sys.write_text(std.path.join(state, "keys"), "")?
+    touch_lock(state)
+    // Opening the box again would replace what is being typed in it.
+    if box_is_open() {
+        notify("The Synapse box is already open", "Send or close it first.", false)
+        emit(Event { event: "busy", reason: .Some("The Synapse box is already open.") })
+        return EXIT_OK
+    }
+    prune_runs(state)
+    let dir = std.path.join(state, "run-${std.sys.Clock.wall().ns}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let r = Run {
+        state: state.clone(), dir, keys_at: 0, voice: .Off, voice_seen: false, voice_idle_at: .None, voice_began: 0,
+        voice_problem: "", text: "", image: .None, image_problem: "",
+        pasted: "", pasted_file: "", left_out: 0, paste_problem: "", note: "",
+    }
+    if !set_submap("synapse") {
+        notify("Synapse capture is not set up", "The \"synapse\" submap is missing from Hyprland's bindings.", true)
+        drop_run(r)
+        emit(Event { event: "config_error", reason: .Some("The \"synapse\" submap is missing from Hyprland's bindings.") })
+        return EXIT_CONFIG
+    }
+    let flow = collect(mut r, w)
+    if r.voice == .Recording || r.voice == .Stopping { cancel_voice() }
+    std.sys.Fs.remove(std.path.join(state, "voice")) ?? ()
+    // The box needs Enter, Escape and Ctrl+V for itself.
+    let _ = set_submap("reset")
+    // From here on nobody may take over: a slow Vein can hold a send for longer than six minutes,
+    // and killing it would lose the message. The HTTP timeouts end it, and the kernel lock covers
+    // a crash.
+    std.sys.Fs.remove(std.path.join(state, "pid")) ?? ()
+    if flow == .Go { return finish(mut r, direct) }
+    drop_run(r)
+    emit(Event.new(if flow == .Cancel { "cancelled" } else { "stopped" }))
+    if flow == .Cancel { EXIT_OK } else { EXIT_REJECTED }
+}
+
+/// `synapse capture [--direct]`. A second press while one runs does nothing.
+pub fn capture(direct: bool) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let state = capture_state_dir() catch { Rejected { why } => return rejected(why) }
+    try {
+        make_private_dir(state)?
+        let w = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer std.sys.SignalWatcher.close(move w) ?? ()
+        let got = acquire(state)?
+        let .Some(lock) = move got else {
+            emit(Event { event: "busy", reason: .Some("A capture is already running.") })
+            return EXIT_OK
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        run_locked(state, direct, w)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            let _ = set_submap("reset")
+            log_journal("capture failed: $path: ${io_why(kind)}")
+            rejected("$path: ${io_why(kind)}")
+        },
+    }
+}

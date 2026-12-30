@@ -1,0 +1,33 @@
+namespace synapse
+
+pub const PLUGIN_ID: str = "local.synapse"
+
+/// What the plugin's `open()` reads. All missing means an empty box.
+@derive(std.Json)
+pub struct Prefill {
+    @std.Json(omit_empty)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty)
+    pub file: Option<str> = .None
+    /// What was pasted, and what was left out. Shown under the text, not sent.
+    @std.Json(omit_empty)
+    pub note: Option<str> = .None
+}
+
+/// omarchy-shell exits 0 but reports trouble, such as an unknown plugin, on stdout. `toggle`
+/// says nothing; `summon` says "ok", or "unknown" when the plugin is missing or disabled.
+pub fn shell_accepted(said: str) -> bool { said == "" || said == "ok" || said == "true" }
+
+/// Opens the box. An empty one toggles. A prefilled one is always summoned: a toggle would close
+/// a box that is already open and lose the prefill. Fails with the reason, also in the journal.
+///
+/// The text is passed on even when it is too long to send, so it can be cut down in the box.
+pub fn open_popup(p: Prefill) needs { std.sys.Process } fails { Rejected } {
+    let method = if p.text.is_none() && p.file.is_none() && p.note.is_none() { "toggle" } else { "summon" }
+    let r = run_tool("omarchy-shell", ["shell", method, PLUGIN_ID, std.json.encode(p)], 10)
+    let said = r.out.trim()
+    if r.ok && shell_accepted(said) { return }
+    let why = if r.ok { "The Omarchy shell could not open $PLUGIN_ID: $said" } else { "The Omarchy shell could not be reached: ${r.err.trim()}" }
+    log_journal(why)
+    fail Rejected { why }
+}

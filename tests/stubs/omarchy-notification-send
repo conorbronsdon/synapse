@@ -1,0 +1,3 @@
+#!/bin/bash
+shift 2
+echo "notify $*" >>"$FAKE/log"

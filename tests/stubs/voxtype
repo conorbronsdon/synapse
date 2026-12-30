@@ -1,0 +1,40 @@
+#!/bin/bash
+state=$XDG_RUNTIME_DIR/voxtype/state
+case "$1 ${2:-}" in
+"status ") cat "$state" ;;
+"record start")
+  echo "voxtype $*" >>"$FAKE/log"
+  for a; do [[ $a == --file=* ]] && echo "${a#--file=}" >"$FAKE/file"; done
+  [[ -e $FAKE/deaf ]] && exit 0
+  echo recording >"$state"
+  if [[ -e $FAKE/autostop ]]; then
+    (
+      sleep "$(<"$FAKE/autostop")"
+      f=$(<"$FAKE/file")
+      if [[ -s $FAKE/speech ]]; then
+        cp "$FAKE/speech" "$f"
+        echo '{"status":"ok","chars":1}' >"$f.done"
+      else
+        echo '{"status":"empty","chars":0}' >"$f.done"
+      fi
+      echo idle >"$state"
+    ) >/dev/null 2>&1 &
+  fi
+  ;;
+"record stop")
+  echo "voxtype $*" >>"$FAKE/log"
+  f=$(<"$FAKE/file")
+  rm -f "$f.done"
+  echo transcribing >"$state"
+  sleep "$(cat "$FAKE/slow" 2>/dev/null || echo 0.2)"
+  echo idle >"$state"
+  if [[ -s $FAKE/speech ]]; then
+    cp "$FAKE/speech" "$f"
+    jq -n --rawfile t "$FAKE/speech" '{status:"ok",text:$t,message:null}'
+  else
+    echo '{"status":"empty","text":"","message":null}'
+    exit 3
+  fi
+  ;;
+"record cancel") echo "voxtype cancel" >>"$FAKE/log"; echo idle >"$state" ;;
+esac

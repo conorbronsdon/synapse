@@ -1,0 +1,82 @@
+namespace synapse
+
+pub const USAGE: str = """
+Usage:
+  synapse send [--to <inbox>] [--file <file>] [--text <text>]
+                                    without --text, the text is read from stdin
+  synapse resend [<entry>]          the whole outbox, or one entry
+  synapse capture [--direct]        speak and pick a screenshot
+  synapse capture key <enter|escape|paste>
+  synapse popup [--text-file <file>] [--attach <file>]
+  synapse check [--file <file>]     the config and a file; sends nothing
+  synapse paste                     the copied file, or the clipboard's image or data
+                                    saved as a file: prints its path
+
+Every command prints JSON, one object per line. Exit codes: 0 done, 1 refused,
+2 not sent (saved in the outbox unless it says otherwise), 3 config or shell problem.
+"""
+
+@derive(std.Eq, std.Show)
+pub enum Cmd {
+    Send { to: Option<str>, file: Option<str>, text: Option<str> },
+    Resend { entry: Option<str> },
+    Capture { direct: bool },
+    CaptureKey { word: str },
+    Popup { text_file: Option<str>, attach: Option<str> },
+    Check { file: Option<str> },
+    Paste,
+    Help,
+}
+
+/// The values of `names`, in that order, from `--name value` pairs. `None` for anything else on
+/// the line: an unknown flag, one given twice, or one without its value.
+priv fn flags(rest: Vec<str>, names: Vec<str>) -> Option<Vec<Option<str>>> {
+    let got: Vec<Option<str>> = names.map { _n => Option<str>.None }
+    if rest.len() % 2 != 0 { return .None }
+    for i in 0..rest.len() / 2 {
+        let hit = false
+        for k in 0..names.len() {
+            if names[k] != rest[i * 2] { continue }
+            if got[k].is_some() { return .None }
+            got[k] = .Some(rest[i * 2 + 1].clone())
+            hit = true
+        }
+        if !hit { return .None }
+    }
+    .Some(got)
+}
+
+/// `None` means the command line makes no sense and the usage should be shown.
+pub fn parse_args(a: Vec<str>) -> Option<Cmd> {
+    if a.is_empty() { return .None }
+    let rest: Vec<str> = a.slice(1, a.len())
+    match a[0] {
+        "send" => {
+            let f = flags(rest, ["--to", "--file", "--text"]) ?? return .None
+            .Some(.Send { to: f[0].clone(), file: f[1].clone(), text: f[2].clone() })
+        },
+        "resend" => {
+            if rest.is_empty() { return .Some(.Resend { entry: .None }) }
+            if rest.len() == 1 && !rest[0].starts_with("-") { .Some(.Resend { entry: .Some(rest[0].clone()) }) } else { .None }
+        },
+        "capture" => {
+            if rest.is_empty() { return .Some(.Capture { direct: false }) }
+            if rest.len() == 1 && rest[0] == "--direct" { return .Some(.Capture { direct: true }) }
+            if rest.len() == 2 && rest[0] == "key" && (rest[1] == "enter" || rest[1] == "escape" || rest[1] == "paste") {
+                return .Some(.CaptureKey { word: rest[1].clone() })
+            }
+            .None
+        },
+        "popup" => {
+            let f = flags(rest, ["--text-file", "--attach"]) ?? return .None
+            .Some(.Popup { text_file: f[0].clone(), attach: f[1].clone() })
+        },
+        "check" => {
+            let f = flags(rest, ["--file"]) ?? return .None
+            .Some(.Check { file: f[0].clone() })
+        },
+        "paste" => if rest.is_empty() { .Some(.Paste) } else { .None },
+        "help" | "-h" | "--help" => .Some(.Help),
+        _ => .None,
+    }
+}

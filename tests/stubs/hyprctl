@@ -1,0 +1,11 @@
+#!/bin/bash
+case "$1" in
+monitors) echo '[{"x":0,"y":0,"width":3840,"height":2160,"scale":1.25,"transform":0,"mirrorOf":"none"},{"x":3072,"y":0,"width":1920,"height":1080,"scale":1,"transform":1,"mirrorOf":"none"}]' ;;
+layers) if [[ -e $FAKE/box-open ]]; then echo '{"DP-1":{"levels":{"3":[{"namespace": "synapse"}]}}}'; else echo '{"DP-1":{"levels":{}}}'; fi ;;
+eval)
+  [[ $2 =~ submap\(\"([a-z]+)\" ]]
+  [[ -e $FAKE/no-submap && ${BASH_REMATCH[1]} == synapse ]] && exit 7
+  echo "submap ${BASH_REMATCH[1]}" >>"$FAKE/log"
+  echo "${BASH_REMATCH[1]}" >"$FAKE/submap"
+  ;;
+esac

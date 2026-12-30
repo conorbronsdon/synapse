@@ -1,0 +1,308 @@
+/// The checks that need no desktop and no network.
+namespace synapse
+
+priv const GOOD_CONFIG: str = "vein_url = \"https://vein.example.ts.net/\"\ndefault_inbox = \"agent\"\ntoken = \"vt_secret\"\n"
+
+priv fn with_dir(f: |str| -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    let t = std.r#test.TempDir.with_prefix("synapse-unit")?
+    let dir = std.r#test.TempDir.keep(move t)
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    f(dir)?
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn config_why(text: str) -> str {
+    try { let _ = parse_config(text, "c.toml")?; "accepted" } catch { ConfigError { why } => why.clone() }
+}
+
+priv fn load_why() -> str needs { std.sys.Env, std.sys.Fs } {
+    try { let c = load_config()?; "loaded ${c.vein_url} ${c.inbox}" } catch { ConfigError { why } => why.clone() }
+}
+
+priv fn file_why(path: str) -> str needs { std.sys.Fs } {
+    try { "ok ${check_file(path)?}" } catch { Rejected { why } => why.clone() }
+}
+
+priv fn message_why(text: str) -> str needs { std.sys.Fs } {
+    try { check_message(Message { inbox: "agent", text: text.clone(), file: .None })?; "ok" } catch { Rejected { why } => why.clone() }
+}
+
+priv fn put(dir: str, name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(dir, name)
+    std.sys.Fs.write(p, bytes)?
+    p
+}
+
+// ---- clipboard ----
+
+test "clipboard: which type is taken" {
+    assert pick_image(["text/html", "image/jpeg", "image/png"]) == .Some("image/png")
+    assert pick_image(["text/plain", "image/bmp"]) == .Some("image/bmp")
+    assert pick_image(["text/plain"]) == .None
+    assert pick_text(["TEXT", "text/plain", "text/plain;charset=utf-8"]) == .Some("text/plain;charset=utf-8")
+    assert pick_text(["TIMESTAMP", "UTF8_STRING"]) == .Some("UTF8_STRING")
+    assert pick_text(["text/html"]) == .None
+    assert pick_other(["TIMESTAMP", "text/html"]) == .Some("text/html")
+    assert pick_other(["TIMESTAMP"]) == .None
+}
+
+test "clipboard: a file extension from the type" {
+    assert extension_for("image/png") == "png" && extension_for("image/jpeg") == "jpg"
+    assert extension_for("text/html;charset=utf-8") == "html"
+    assert extension_for("application/x-tar") == "tar"
+    assert extension_for("application/vnd.oasis.opendocument.text") == "bin"
+    assert extension_for("weird/../../etc") == "bin" && extension_for("nothing") == "bin"
+}
+
+test "clipboard: the paths in a list of files" {
+    let list = "# a comment\r\nfile:///tmp/a%20b+%C3%BC.txt\r\nhttps://example.com/x\r\nfile://localhost/etc/hosts\r\nfile:/one/slash\r\n"
+    assert copied_files(list) == ["/tmp/a b+ü.txt", "/etc/hosts", "/one/slash"]
+    assert copied_files("https://example.com/").is_empty()
+    assert copied_files("file:///tmp/100%zz") == ["/tmp/100%zz"]
+}
+
+test "clipboard: what is shown and sent" {
+    assert first_line("\n   \n  hello there \nmore") == "hello there"
+    assert left_out_note(0) == "" && left_out_note(1).contains("1 more copied file was") && left_out_note(4).contains("4 more")
+    assert with_pasted("look", "a\nb") == "look\n\nClipboard:\na\nb"
+    assert with_pasted("", "a") == "Clipboard:\na"
+}
+
+// ---- config ----
+
+test "config: accepts a good file, and 0600 on it" {
+    provide { std.sys.Host } {
+        with_dir() { dir =>
+            let p = put(dir, "config.toml", std.bytes.of_str(GOOD_CONFIG))?
+            set_mode(p, 0o600)?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.TestControl.set("SYNAPSE_CONFIG", p)
+                assert load_why() == "loaded https://vein.example.ts.net agent"
+            }
+        }?
+    }
+}
+
+test "config: refuses a file others can read, also behind a link" {
+    provide { std.sys.Host } {
+        with_dir() { dir =>
+            let p = put(dir, "config.toml", std.bytes.of_str(GOOD_CONFIG))?
+            let link = std.path.join(dir, "link.toml")
+            let ln = run_tool("ln", ["-s", p.clone(), link.clone()], 5)
+            assert ln.ok
+            for mode in [0o644u32, 0o640, 0o604] {
+                set_mode(p, mode)?
+                for path in [p.clone(), link.clone()] {
+                    provide { std.sys.Env.Test } {
+                        std.sys.Env.TestControl.set("SYNAPSE_CONFIG", path)
+                        let why = load_why()
+                        assert why.contains("chmod 600")
+                        assert !why.contains("vt_secret")
+                    }
+                }
+            }
+        }?
+    }
+}
+
+test "config: refuses a bad address, a bad inbox and an empty token" {
+    assert config_why(GOOD_CONFIG) == "accepted"
+    assert config_why(GOOD_CONFIG.replace("https://", "http://")).contains("https://")
+    assert config_why(GOOD_CONFIG.replace("https://vein", "http://localhost@vein")).contains("https://")
+    assert config_why(GOOD_CONFIG.replace("https://vein.example.ts.net", "http://127.0.0.1.evil.example")).contains("https://")
+    assert config_why(GOOD_CONFIG.replace("https://vein.example.ts.net", "http://127.0.0.1:9000")) == "accepted"
+    assert config_why(GOOD_CONFIG.replace("https://vein.example.ts.net/", "")).contains("https://")
+    assert config_why(GOOD_CONFIG.replace("agent", "../admin")).contains("default_inbox")
+    assert config_why(GOOD_CONFIG.replace("vt_secret", "")).contains("token is empty")
+    let broken = config_why("token = \"vt_secret\nvein_url = 1")
+    assert broken.contains("not valid TOML")
+    assert !broken.contains("vt_secret")
+}
+
+test "config: plain http only for the one named tailnet host" {
+    let plain: str = GOOD_CONFIG.replace("https://vein.example.ts.net/", "http://vein.example.ts.net:9000")
+    let named: str = "plain_http_host = \"vein.example.ts.net\"\n$plain"
+    assert config_why(plain).contains("https://")
+    assert config_why(named) == "accepted"
+    for other in ["http://other.example.ts.net:9000", "http://vein.example.ts.net.evil.example", "http://vein.example.ts.net@evil.example", "http://evil.example/vein.example.ts.net", "http://"] {
+        assert config_why(named.replace("http://vein.example.ts.net:9000", other)).contains("https://")
+    }
+    assert config_why("plain_http_host = \"evil.example\"\n${GOOD_CONFIG}").contains(".ts.net")
+    assert config_why("plain_http_host = \"\"\n$plain").contains("https://")
+}
+
+test "config: a missing file is explained" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("SYNAPSE_CONFIG", "/nonexistent/config.toml")
+            assert load_why().contains("No config at /nonexistent/config.toml")
+        }
+    }
+}
+
+// ---- command line ----
+
+test "args: every form" {
+    assert parse_args(["send"]) == .Some(.Send { to: .None, file: .None, text: .None })
+    assert parse_args(["send", "--file", "-odd.png", "--to", "ops", "--text", "hi"]) == .Some(.Send { to: .Some("ops"), file: .Some("-odd.png"), text: .Some("hi") })
+    assert parse_args(["resend"]) == .Some(.Resend { entry: .None })
+    assert parse_args(["resend", "x"]) == .Some(.Resend { entry: .Some("x") })
+    assert parse_args(["capture"]) == .Some(.Capture { direct: false })
+    assert parse_args(["capture", "--direct"]) == .Some(.Capture { direct: true })
+    assert parse_args(["capture", "key", "paste"]) == .Some(.CaptureKey { word: "paste" })
+    assert parse_args(["check"]) == .Some(.Check { file: .None })
+    assert parse_args(["check", "--file", "x.pdf"]) == .Some(.Check { file: .Some("x.pdf") })
+    assert parse_args(["paste"]) == .Some(.Paste)
+    let nothing: Vec<str> = []
+    assert parse_args(nothing) == .None
+    assert parse_args(["--bogus"]) == .None
+    assert parse_args(["send", "--text"]) == .None
+    assert parse_args(["send", "--bogus", "x"]) == .None
+    assert parse_args(["capture", "key", "q"]) == .None
+}
+
+test "args: popup prefill" {
+    let both: Option<Cmd> = .Some(.Popup { text_file: .Some("t.txt"), attach: .Some("-odd.png") })
+    assert parse_args(["popup"]) == .Some(.Popup { text_file: .None, attach: .None })
+    assert parse_args(["popup", "--text-file", "t.txt", "--attach", "-odd.png"]) == both
+    assert parse_args(["popup", "--attach", "-odd.png", "--text-file", "t.txt"]) == both
+    assert parse_args(["popup", "--attach"]) == .None
+    assert parse_args(["popup", "--bogus", "x"]) == .None
+    assert parse_args(["popup", "--attach", "a", "--attach", "b"]) == .None
+}
+
+// ---- popup ----
+
+test "popup: the payload keeps text exact, and paths become absolute" {
+    let text = "He said \"hi\" \\ there\nümläut 猫"
+    let json = std.json.encode(Prefill { text: .Some(text.clone()), file: .Some("/a/shot.png") })
+    let back = std.json.decode<Prefill>(json)?
+    assert back.text == .Some(text)
+    assert back.file == .Some("/a/shot.png")
+    assert std.json.encode(Prefill {}) == "{}"
+    assert std.json.encode(Prefill { note: .Some("n") }) == "{\"note\":\"n\"}"
+    provide { std.sys.Host } {
+        assert absolute("shot.png").starts_with("/")
+        assert absolute("shot.png").ends_with("/shot.png")
+        assert absolute("/x/y.png") == "/x/y.png"
+    }
+}
+
+test "popup: knows when the shell refused" {
+    assert shell_accepted("") && shell_accepted("ok")
+    assert !shell_accepted("unknown") && !shell_accepted("false")
+}
+
+// ---- outbox ----
+
+test "outbox: slugs" {
+    assert slug("Receipt Photo") == "receipt-photo"
+    assert slug("  !!! ") == "message"
+    assert slug("Hello, world: this is a very long message indeed") == "hello-world-this-is-a-very-lon"
+}
+
+test "outbox: a file entry round-trips and its file can't overwrite meta.json" {
+    provide { std.sys.Host } {
+        with_dir() { dir =>
+            let src = put(dir, "meta.json", std.bytes.of_str("{\"user\":\"data\"}"))?
+            provide { std.sys.Env.Test } {
+                std.sys.Env.TestControl.set("SYNAPSE_OUTBOX", std.path.join(dir, "outbox"))
+                let e = outbox_save(Message { inbox: "ops", text: "two\nlines", file: .Some(src) }, "boom", true)?
+                assert e.ends_with("-meta-json")
+                assert std.sys.Fs.read_text(std.path.join(e, "file/meta.json"))? == "{\"user\":\"data\"}"
+                let got = outbox_load(e)?
+                assert got.meta.filename == .Some("meta.json") && got.meta.size == 15 && got.meta.error == "boom"
+                assert got.message.text == "two\nlines" && got.message.inbox == "ops"
+                assert got.message.file == .Some(std.path.join(e, "file/meta.json"))
+                assert (std.sys.Fs.stat(e)?.mode & 0o777) == 0o700
+                assert (std.sys.Fs.stat(std.path.join(e, "text.txt"))?.mode & 0o777) == 0o600
+            }
+        }?
+    }
+}
+
+test "outbox: a text entry, and two of the same name" {
+    provide { std.sys.Host } {
+        with_dir() { dir =>
+            provide { std.sys.Env.Test, std.sys.Clock.Test } {
+                std.sys.Env.TestControl.set("SYNAPSE_OUTBOX", std.path.join(dir, "outbox"))
+                let m = Message { inbox: "agent", text: "Receipt photo", file: .None }
+                let a = outbox_save(m, "e1", true)?
+                let b = outbox_save(m, "e2", true)?
+                assert a != b
+                assert outbox_list() == [a.clone(), b.clone()]
+                assert !std.sys.Fs.exists(std.path.join(a, "file"))?
+                let e = outbox_load(a)?
+                assert e.message.file == .None && e.message.text == "Receipt photo"
+                outbox_failed(e, "again", false)
+                let again = outbox_load(a)?
+                assert again.meta.error == "again" && again.meta.attempts == 2 && !again.meta.auto_retry
+            }
+        }?
+    }
+}
+
+// ---- validation ----
+
+test "validate: text" {
+    provide { std.sys.Host } {
+        assert message_why("  \n ").contains("empty")
+        assert message_why("hi") == "ok"
+        assert message_why(std.text.from_utf8(Vec.filled<u8>(16_384, 'a'))?) == "ok"
+        assert message_why(std.text.from_utf8(Vec.filled<u8>(16_385, 'a'))?).contains("16385 bytes")
+    }
+}
+
+test "validate: any type of file is fine, but not an empty or unreadable one" {
+    provide { std.sys.Host } {
+        with_dir() { dir =>
+            for name in ["IMG_1.JPG", "a.zip", "a.AppImage", "a.docx", "Makefile"] {
+                assert file_why(put(dir, name, std.bytes.of_str("hi"))?) == "ok 2"
+            }
+            assert file_why(put(dir, "program", [0x7f, 'E', 'L', 'F', 2, 1])?) == "ok 6"
+            assert file_why(put(dir, "none.txt", [])?).contains("is empty")
+            let locked = put(dir, "locked.txt", std.bytes.of_str("x"))?
+            set_mode(locked, 0o000)?
+            assert file_why(locked).contains("permission denied")
+        }?
+    }
+}
+
+test "validate: the size limit is inclusive" {
+    provide { std.sys.Host } {
+        with_dir() { dir =>
+            assert file_why(put(dir, "ok.txt", Vec.filled<u8>(MAX_FILE, 'a'))?) == "ok 15728640"
+            let why = file_why(put(dir, "big.txt", Vec.filled<u8>(MAX_FILE + 1, 'a'))?)
+            assert why.contains("15728641 bytes") && why.contains("15 MiB")
+        }?
+    }
+}
+
+test "validate: a missing file and a folder" {
+    provide { std.sys.Host } {
+        assert file_why("/nonexistent/x.png").contains("does not exist")
+        assert file_why("/tmp").contains("not a regular file")
+    }
+}
+
+// ---- capture ----
+
+test "capture: areas, clicks and monitors" {
+    assert parse_area("100 200 640 480\n") == .Some(Area { x: 100, y: 200, w: 640, h: 480 })
+    assert parse_area("-1920 0 5 5") == .Some(Area { x: -1920, y: 0, w: 5, h: 5 })
+    assert parse_area("1 2 3") == .None && parse_area("a b c d") == .None
+    assert is_click(Area { x: 0, y: 0, w: 9, h: 9 }) && !is_click(Area { x: 0, y: 0, w: 9, h: 10 })
+    let both: Vec<Monitor> = [Monitor { x: 0, y: 0, width: 3840, height: 2160, scale: 1.25, transform: 0, mirrorOf: .Some("none") }, Monitor { x: 3072, y: 0, width: 1920, height: 1080, scale: 1.0, transform: 1, mirrorOf: .None }]
+    assert monitor_at(both, 4000, 10) == .Some(Area { x: 3072, y: 0, w: 1080, h: 1920 })
+    assert monitor_at(both, 9000, 10) == .None
+}
+
+test "capture: blank markers" {
+    assert is_blank_marker("[BLANK_AUDIO]") && is_blank_marker("(silence)")
+    assert !is_blank_marker("[1] first point") && !is_blank_marker("hello") && !is_blank_marker("[a] and [b2]")
+}

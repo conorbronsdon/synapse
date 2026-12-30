@@ -1,0 +1,6 @@
+#!/bin/bash
+# The clipboard: `clip-types` lists the types it offers, and `clip-<type>` holds each one's data,
+# with every / as a _.
+echo "wl-paste $*" >>"$FAKE/log"
+[[ -e $FAKE/clip-types ]] || { echo "Nothing is copied" >&2; exit 1; }
+if [[ $1 == --list-types ]]; then cat "$FAKE/clip-types"; else cat "$FAKE/clip-${3//\//_}"; fi

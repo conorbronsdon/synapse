@@ -1,0 +1,8 @@
+#!/bin/bash
+echo "slurp $1" >>"$FAKE/log"
+case "$(<"$FAKE/slurp")" in
+wait) touch "$FAKE/slurp-up"; exec sleep 60 ;;
+cancel) echo "selection cancelled" >&2; exit 1 ;;
+fail) echo "compositor doesn't support it" >&2; exit 1 ;;
+*) sleep "$(cat "$FAKE/slurp-delay" 2>/dev/null || echo 0)"; cat "$FAKE/slurp" ;;
+esac
