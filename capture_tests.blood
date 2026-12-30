@@ -74,7 +74,7 @@ priv fn Case.copy_file(c: Case, name: str, data: str) needs { std.sys.Fs } {
     c.clip("text/uri-list", "file://${c.fake}/${name.replace(" ", "%20")}\r\n")
 }
 
-/// A capture without a screenshot: Ctrl+V during the selection, then Enter until it ends.
+/// A capture without a screenshot: Ctrl+V during the selection, then one Enter.
 priv fn Case.paste_run(c: Case, args: Vec<str>) -> u64
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     c.set("slurp", "wait")
@@ -84,11 +84,6 @@ priv fn Case.paste_run(c: Case, args: Vec<str>) -> u64
     c.key("paste")
     c.until_log("wl-paste --list-types")
     nap(500)
-    // Text leaves the selection up, so there it takes one Enter more.
-    if c.get("log").contains("--type text/plain") {
-        c.key("enter")
-        nap(500)
-    }
     c.key("enter")
     ended(mut kid)
 }
@@ -236,7 +231,7 @@ test "selecting: a click gives the monitor slurp reports" {
 
 @tag("e2e")
 @timeout(ms: 60000)
-test "selecting: Enter means no image" {
+test "selecting: one Enter means no image and stops the recording" {
     provide { std.sys.Host } {
         let c = case_new()?
         defer c.done()
@@ -245,9 +240,9 @@ test "selecting: Enter means no image" {
         defer std.sys.IoChild.abort(move kid)
         c.until_slurp()
         c.key("enter")
-        nap(500)
-        c.key("enter")
         assert ended(mut kid) == 0
+        c.want("record stop")
+        assert c.get("popup-text") == "look at this"
         c.wont("grim ")
         c.want("popup")
         assert !c.has_file("popup-file")
@@ -421,9 +416,130 @@ test "selecting: Enter just after silence stopped it" {
         c.until_slurp()
         nap(400)
         c.key("enter")
-        c.key("enter")
         assert ended(mut kid) == 0
         assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Enter as the selection closes keeps the area" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "closing")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("grim 100,200 640x480")
+        c.want("record stop")
+        assert c.get("popup-text") == "look at this"
+        assert c.get("popup-file").ends_with("/screenshot.png")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Enter before Voxtype has begun still stops it" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        c.set("late", "1.5")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("record stop")
+        c.wont("stop too early")
+        assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: a second Enter changes nothing" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        c.set("slow", "2")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        c.until_log("record stop")
+        c.key("enter")
+        assert ended(mut kid) == 0
+        assert c.sh("grep -c 'record stop' \"$$FAKE/log\"") == "1"
+        assert c.sh("grep -c 'popup summon' \"$$FAKE/log\"") == "1"
+        assert c.get("popup-text") == "look at this"
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: a click or drag alone leaves the recording on" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_log("grim ")
+        nap(1000)
+        assert alive(mut kid)
+        c.wont("record stop")
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("record stop")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "selecting: Escape while transcribing after one Enter" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "wait")
+        c.set("slow", "5")
+        let kid = c.bg(["capture"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        c.until_log("record stop")
+        c.key("escape")
+        assert ended(mut kid) == 0
+        c.want("voxtype cancel")
+        c.wont("popup")
+        c.clean()
+    }
+}
+
+@tag("e2e")
+@timeout(ms: 60000)
+test "direct: one Enter as the selection closes sends the area" {
+    provide { std.sys.Host } {
+        let c = case_new()?
+        defer c.done()
+        c.set("slurp", "closing")
+        let kid = c.bg(["capture", "--direct"])?
+        defer std.sys.IoChild.abort(move kid)
+        c.until_slurp()
+        c.key("enter")
+        assert ended(mut kid) == 0
+        c.want("grim 100,200 640x480")
+        c.want("record stop")
+        c.want("send agent [look at this] [up-1]")
+        c.wont("popup")
         c.clean()
     }
 }
@@ -713,8 +829,6 @@ test "direct: without an image sends text" {
         defer std.sys.IoChild.abort(move kid)
         c.until_slurp()
         c.key("enter")
-        nap(500)
-        c.key("enter")
         assert ended(mut kid) == 0
         c.want("send agent [look at this] [no file]")
         c.wont("upload ")
@@ -841,8 +955,6 @@ test "direct: nothing captured: notification only" {
         let kid = c.bg(["capture", "--direct"])?
         defer std.sys.IoChild.abort(move kid)
         c.until_slurp()
-        c.key("enter")
-        nap(500)
         c.key("enter")
         assert ended(mut kid) == 0
         c.want("notify Nothing captured")

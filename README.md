@@ -32,7 +32,7 @@ During a capture:
 |---|---|---|
 | Click | the whole monitor | |
 | Drag | that area | |
-| Enter | no image | stop and go on |
+| Enter | no image, stop recording and go on | stop recording and go on |
 | Ctrl+V | whatever is on the clipboard | whatever is on the clipboard |
 | Escape | cancel everything | cancel everything |
 

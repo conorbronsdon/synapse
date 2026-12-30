@@ -8,7 +8,7 @@ o.rebind("SUPER + SHIFT + M", "Synapse: capture and send directly", "synapse cap
 
 -- Active only during a capture. Synapse switches it on and off.
 hl.define_submap("synapse", function()
-  o.bind("RETURN", "Synapse: no image, or stop recording", "synapse capture key enter")
+  o.bind("RETURN", "Synapse: stop picking and recording", "synapse capture key enter")
   o.bind("ESCAPE", "Synapse: cancel", "synapse capture key escape")
   o.bind("CTRL + V", "Synapse: use the clipboard", "synapse capture key paste")
   -- Spare key: gives the normal keys back even if Synapse is gone.

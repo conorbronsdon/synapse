@@ -6,6 +6,10 @@ case "$1 ${2:-}" in
   echo "voxtype $*" >>"$FAKE/log"
   for a; do [[ $a == --file=* ]] && echo "${a#--file=}" >"$FAKE/file"; done
   [[ -e $FAKE/deaf ]] && exit 0
+  if [[ -e $FAKE/late ]]; then
+    (sleep "$(<"$FAKE/late")"; echo recording >"$state") >/dev/null 2>&1 &
+    exit 0
+  fi
   echo recording >"$state"
   if [[ -e $FAKE/autostop ]]; then
     (
@@ -23,6 +27,7 @@ case "$1 ${2:-}" in
   ;;
 "record stop")
   echo "voxtype $*" >>"$FAKE/log"
+  [[ $(<"$state") == recording ]] || echo "stop too early" >>"$FAKE/log"
   f=$(<"$FAKE/file")
   rm -f "$f.done"
   echo transcribing >"$state"

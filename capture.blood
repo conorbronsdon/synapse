@@ -19,6 +19,7 @@ priv const START_SECS: u64 = 5 // for Voxtype to begin recording
 priv const VOICE_SECS: u64 = 430 // Voxtype's 300 s cap, plus time to transcribe
 priv const STOP_SECS: u64 = 120 // to transcribe after Enter
 priv const SELECT_SECS: u64 = 330 // an abandoned selection
+priv const CLOSING_NS: u64 = 150_000_000 // for slurp to hand over an area picked just before Enter
 priv const PASTED_TEXT: str = "clipboard.txt"
 priv const TINY_PX: i64 = 10 // a drag smaller than this both ways is a click
 priv const DAY_NS: i64 = 86_400_000_000_000
@@ -42,6 +43,8 @@ priv struct Run {
     voice_seen: bool
     voice_idle_at: Option<u64>
     voice_began: u64
+    /// Enter was pressed: the recording ends as soon as it can.
+    stop_asked: bool
     voice_problem: str
     text: str
     image: Option<str>
@@ -424,7 +427,8 @@ priv fn join_paste(mut r: Run) -> Vec<str> {
 
 priv enum Picked { Area, NoImage, Paste, Failed { why: str }, Leave { flow: Flow } }
 
-/// Shows slurp and waits for a click, a drag or a key.
+/// Shows slurp and waits for a click, a drag or a key. Enter ends the selection and asks for the
+/// recording to stop too, so one press is enough for both.
 priv fn pick_area(mut r: Run, w: std.sys.SignalWatcher) -> Picked
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
     let c = std.sys.command("slurp")
@@ -435,6 +439,7 @@ priv fn pick_area(mut r: Run, w: std.sys.SignalWatcher) -> Picked
         ..std.sys.SpawnOptions.piped()
     }
     let began = std.sys.Clock.now()
+    let entered: Option<u64> = .None
     let kid = std.sys.spawn_io(c, opts)?
     // Every way out takes the overlay down first.
     defer std.sys.IoChild.abort(move kid)
@@ -450,12 +455,19 @@ priv fn pick_area(mut r: Run, w: std.sys.SignalWatcher) -> Picked
         let key = next_key(mut r, w)
         poll_voice(mut r)
         match key {
-            .Some(.Enter) => return .NoImage,
+            // Not at once: slurp may be closing with an area picked a moment ago.
+            .Some(.Enter) => if entered.is_none() {
+                r.stop_asked = true
+                entered = .Some(std.sys.Clock.now())
+            },
             // Pasted text leaves the selection up: a screenshot can still go along.
             .Some(.Paste) => if take_paste(mut r) != .Text { return .Paste },
             .Some(.Escape) => return .Leave { flow: .Cancel },
             .Some(.Quit) => return .Leave { flow: .Quit },
             .None => {},
+        }
+        if entered is .Some(at) {
+            if std.sys.Clock.now() - at >= CLOSING_NS { return .NoImage }
         }
         if secs_since(began) >= SELECT_SECS { return .Failed { why: "No area was selected in time." } }
     }
@@ -592,14 +604,18 @@ priv fn collect(mut r: Run, w: std.sys.SignalWatcher) -> Flow
         poll_voice(mut r)
         if r.voice == .Done { break }
         match key {
-            .Some(.Enter) => {
-                let stopped = stop_voice(mut r, w)
-                if stopped != .Go { return stopped }
-            },
+            .Some(.Enter) => { r.stop_asked = true },
             .Some(.Escape) => return .Cancel,
             .Some(.Quit) => return .Quit,
             .Some(.Paste) => { let _ = take_paste(mut r) },
             .None => {},
+        }
+        // Voxtype can't stop what it hasn't started, and Enter may come that early. poll_voice
+        // gives up if it never starts.
+        if r.stop_asked && r.voice_seen {
+            r.stop_asked = false
+            let stopped = stop_voice(mut r, w)
+            if stopped != .Go { return stopped }
         }
     }
     .Go
@@ -626,7 +642,7 @@ priv fn run_locked(state: str, direct: bool, w: std.sys.SignalWatcher) -> u8
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     let r = Run {
         state: state.clone(), dir, keys_at: 0, voice: .Off, voice_seen: false, voice_idle_at: .None, voice_began: 0,
-        voice_problem: "", text: "", image: .None, image_problem: "",
+        stop_asked: false, voice_problem: "", text: "", image: .None, image_problem: "",
         pasted: "", pasted_file: "", left_out: 0, paste_problem: "", note: "",
     }
     if !set_submap("synapse") {
